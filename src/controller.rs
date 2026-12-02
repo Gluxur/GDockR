@@ -134,16 +134,29 @@ impl<O: WindowOps> Controller<O> {
         v
     }
 
+    /// Journalise (et sauve) le masquage AVANT de l'appliquer.
+    fn hide_journaled(&mut self, hide: &[Hwnd]) {
+        if hide.is_empty() {
+            return;
+        }
+        for &h in hide {
+            self.journal.set_hidden(h, true);
+        }
+        self.save_journal();
+        for &h in hide {
+            self.ops.set_visible(h, false);
+        }
+    }
+
     fn relayout(&mut self) {
+        // Pendant la grace de fermeture, on ne recache rien (un onglet inactif peut
+        // afficher sa boite « enregistrer ? ») : on ne fait que replacer.
+        let closing = self.closing.is_some();
         if self.minimized {
-            if OWNER_MODE == OwnerMode::Manual {
-                for h in self.live_docked() {
-                    if !self.hidden_by_us(h) {
-                        self.ops.set_visible(h, false);
-                        self.journal.set_hidden(h, true);
-                    }
-                }
-                self.save_journal();
+            if OWNER_MODE == OwnerMode::Manual && !closing {
+                let hide: Vec<Hwnd> =
+                    self.live_docked().into_iter().filter(|&h| !self.hidden_by_us(h)).collect();
+                self.hide_journaled(&hide);
             }
             // Native : le proprietaire (frame) gere la minimisation.
             return;
@@ -151,7 +164,7 @@ impl<O: WindowOps> Controller<O> {
         let computed = self.computed();
         let mut batch = Vec::new();
         let mut show = Vec::new();
-        let mut journal_changed = false;
+        let mut hide = Vec::new();
         for g in &computed.groups {
             for (i, sid) in g.slots.iter().enumerate() {
                 let Some(h) = self.slots.get(sid).and_then(|s| s.hwnd) else { continue };
@@ -163,27 +176,27 @@ impl<O: WindowOps> Controller<O> {
                     if self.hidden_by_us(h) {
                         show.push(h);
                     }
-                } else if !self.hidden_by_us(h) {
-                    self.ops.set_visible(h, false);
-                    self.journal.set_hidden(h, true);
-                    journal_changed = true;
+                } else if !closing && !self.hidden_by_us(h) {
+                    hide.push(h);
                 }
             }
         }
+        self.hide_journaled(&hide);
         if !batch.is_empty() {
             self.ops.place(&batch);
         }
-        for h in show {
+        // Montrer : on applique puis on journalise (l'etat sur ecran est le plus sur).
+        for &h in &show {
             self.ops.set_visible(h, true);
             self.journal.set_hidden(h, false);
-            journal_changed = true;
         }
-        if journal_changed {
+        if !show.is_empty() {
             self.save_journal();
         }
     }
 
     /// Nouveau slot pour une fenetre etrangere ; false si la prise de possession echoue.
+    /// Toute modification est journalisee ET sauvee avant d'etre appliquee.
     fn dock_foreign(&mut self, h: Hwnd, target: DropTarget) -> bool {
         if !self.ops.is_alive(h) || self.by_hwnd.contains_key(&h) {
             return false;
@@ -192,18 +205,20 @@ impl<O: WindowOps> Controller<O> {
         self.journal.record(h, original);
         match OWNER_MODE {
             OwnerMode::Native => {
+                self.save_journal();
                 if self.ops.set_owner(h, Some(self.frame)).is_err() {
                     // Fenetre non modifiee : on oublie l'entree sans appel ops.
                     self.journal.forget(h);
+                    self.save_journal();
                     return false;
                 }
             }
             OwnerMode::Manual => {
-                self.ops.set_tool_window(h, true);
                 self.journal.set_tool_window(h, true);
+                self.save_journal();
+                self.ops.set_tool_window(h, true);
             }
         }
-        self.save_journal();
         self.ops.restore_if_minmax(h);
         let slot = self.next_slot;
         self.next_slot += 1;
@@ -246,21 +261,25 @@ impl<O: WindowOps> Controller<O> {
         }
     }
 
+    /// `window_rect` : rectangle VISIBLE de la fenetre en coordonnees ecran
+    /// (compense DWM, sans bordures invisibles), comparable a l'emplacement place.
+    /// Une fin de glisser d'un autre hwnd que celui en cours est ignoree (etat intact).
     pub fn on_drag_end(&mut self, h: Hwnd, cursor: Point, window_rect: Rect) {
         let drag = self.drag;
+        match drag {
+            DragState::Foreign { hwnd } | DragState::Docked { hwnd, .. } if hwnd != h => return,
+            _ => {}
+        }
         self.reset_drag();
         match drag {
             DragState::Idle => {}
-            DragState::Foreign { hwnd } => {
-                if hwnd != h {
-                    return;
-                }
+            DragState::Foreign { .. } => {
                 if let Some(target) = self.hit_at(cursor) {
                     self.dock_foreign(h, target);
                 }
             }
-            DragState::Docked { hwnd, slot, origin } => {
-                if hwnd != h || !self.slots.contains_key(&slot) {
+            DragState::Docked { slot, origin, .. } => {
+                if !self.slots.contains_key(&slot) {
                     return;
                 }
                 match self.hit_at(cursor) {
@@ -689,5 +708,84 @@ mod tests {
         c.ops.kill(10);
         c.on_destroyed(10);
         assert!(c.shutdown_tick(t0 + Duration::from_secs(1)));
+    }
+
+    fn tmp_journal(name: &str) -> PathBuf {
+        std::env::temp_dir()
+            .join(format!("det_ctl_{name}_{}", std::process::id()))
+            .join("state.json")
+    }
+
+    /// L'entree de log juste avant `op` est la sonde disque attendue.
+    fn assert_probe_before(log: &[String], op: &str, probe: &str) {
+        let i = log.iter().position(|l| l == op).unwrap_or_else(|| panic!("{op} absent: {log:?}"));
+        assert!(i > 0 && log[i - 1] == probe, "avant {op} : attendu {probe}, log {log:?}");
+    }
+
+    #[test]
+    fn journal_saved_before_window_modified() {
+        let path = tmp_journal("order");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let mut ops = FakeOps::new();
+        ops.add_window(10);
+        ops.add_window(11);
+        ops.journal_probe = Some(path.clone());
+        let mut c = Controller::new(ops, FRAME, Some(path.clone()));
+        c.on_frame_changed(CLIENT, 1.0, false);
+        drop_on(&mut c, 10, DropTarget::Root);
+        let g10 = group_of_hwnd(&c, 10);
+        drop_on(&mut c, 11, DropTarget::Group { group: g10, side: None });
+        let log = c.ops.log.clone();
+        // set_owner : l'entree est deja sur disque.
+        assert_probe_before(&log, "set_owner:10", "disk:10:recorded=true:hidden=false:tool=false");
+        assert_probe_before(&log, "set_owner:11", "disk:11:recorded=true:hidden=false:tool=false");
+        // masquage de l'onglet inactif : hidden_by_us deja sauve.
+        assert_probe_before(&log, "set_visible:10:false", "disk:10:recorded=true:hidden=true:tool=false");
+        assert!(!c.ops.visible(10));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn owner_failure_forgets_entry_on_disk() {
+        let path = tmp_journal("ownerfail");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let mut ops = FakeOps::new();
+        ops.add_window(10);
+        ops.fail_owner.insert(10);
+        let mut c = Controller::new(ops, FRAME, Some(path.clone()));
+        c.on_frame_changed(CLIENT, 1.0, false);
+        drop_on(&mut c, 10, DropTarget::Root);
+        assert!(Journal::load(&path).entries.is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn shutdown_grace_does_not_rehide() {
+        let mut c = ctl();
+        drop_on(&mut c, 10, DropTarget::Root);
+        let g10 = group_of_hwnd(&c, 10);
+        drop_on(&mut c, 11, DropTarget::Group { group: g10, side: None });
+        let t0 = Instant::now();
+        c.begin_shutdown(t0);
+        assert!(c.ops.visible(10) && c.ops.visible(11));
+        c.on_frame_changed(Rect::new(50, 50, 1000, 800), 1.0, false);
+        assert!(c.ops.visible(10) && c.ops.visible(11));
+        let s10 = c.by_hwnd[&10];
+        c.on_tab_clicked(s10);
+        assert!(c.ops.visible(10) && c.ops.visible(11));
+        assert!(!c.journal.entries[&10].hidden_by_us && !c.journal.entries[&11].hidden_by_us);
+    }
+
+    #[test]
+    fn drag_end_of_other_hwnd_is_ignored() {
+        let mut c = ctl();
+        c.on_drag_start(10, true, WR);
+        let overlay = c.overlay().clone();
+        c.on_drag_end(11, CLIENT.center(), WR);
+        assert_eq!(c.drag, DragState::Foreign { hwnd: 10 });
+        assert_eq!(*c.overlay(), overlay);
+        assert!(c.layout.is_empty());
+        c.on_drag_end(10, CLIENT.center(), WR);
+        assert_eq!(c.ops.owner(10), Some(FRAME));
     }
 }

@@ -61,6 +61,10 @@ mod fake {
         pub wins: HashMap<Hwnd, FakeWin>,
         pub fail_owner: HashSet<Hwnd>,
         pub log: Vec<String>,
+        /// Si defini : chaque modification d'une fenetre logue d'abord l'etat du journal
+        /// SUR DISQUE (`disk:<h>:recorded=<b>:hidden=<b>:tool=<b>`), pour verifier
+        /// « journalise et sauve avant d'appliquer ».
+        pub journal_probe: Option<std::path::PathBuf>,
     }
 
     impl FakeOps {
@@ -73,6 +77,17 @@ mod fake {
         pub fn closed(&self, h: Hwnd) -> bool { self.wins.get(&h).is_some_and(|w| w.closed) }
         pub fn set_minmax(&mut self, h: Hwnd, v: bool) { if let Some(w) = self.wins.get_mut(&h) { w.minmax = v; } }
         pub fn minmax(&self, h: Hwnd) -> bool { self.wins.get(&h).is_some_and(|w| w.minmax) }
+        fn probe(&mut self, h: Hwnd) {
+            let Some(p) = &self.journal_probe else { return };
+            let j = crate::safety::Journal::load(p);
+            let e = j.entries.get(&(h as i64));
+            self.log.push(format!(
+                "disk:{h}:recorded={}:hidden={}:tool={}",
+                e.is_some(),
+                e.is_some_and(|e| e.hidden_by_us),
+                e.is_some_and(|e| e.tool_window_added)
+            ));
+        }
         pub fn kill(&mut self, h: Hwnd) { if let Some(w) = self.wins.get_mut(&h) { w.alive = false; } }
     }
 
@@ -80,6 +95,7 @@ mod fake {
         fn is_alive(&self, h: Hwnd) -> bool { self.wins.get(&h).is_some_and(|w| w.alive) }
         fn owner(&self, h: Hwnd) -> Option<Hwnd> { self.wins.get(&h).and_then(|w| w.owner) }
         fn set_owner(&mut self, h: Hwnd, owner: Option<Hwnd>) -> Result<(), OpError> {
+            self.probe(h);
             self.log.push(format!("set_owner:{h}"));
             if self.fail_owner.contains(&h) { return Err(OpError); }
             match self.wins.get_mut(&h) {
@@ -88,6 +104,7 @@ mod fake {
             }
         }
         fn set_visible(&mut self, h: Hwnd, visible: bool) {
+            self.probe(h);
             self.log.push(format!("set_visible:{h}:{visible}"));
             if let Some(w) = self.wins.get_mut(&h) { w.visible = visible; }
         }
@@ -107,6 +124,7 @@ mod fake {
             if let Some(w) = self.wins.get_mut(&h) { w.closed = true; }
         }
         fn set_tool_window(&mut self, h: Hwnd, on: bool) {
+            self.probe(h);
             self.log.push(format!("set_tool_window:{h}:{on}"));
             if let Some(w) = self.wins.get_mut(&h) { w.tool = on; }
         }
