@@ -75,7 +75,7 @@ pub struct Controller<O: WindowOps> {
 
 fn metrics(scale: f32) -> Metrics {
     let px = |v: f32| (v * scale).round() as i32;
-    Metrics { tab_strip_h: px(30.0), splitter: px(6.0), min_pane: px(80.0) }
+    Metrics { tab_strip_h: px(30.0), splitter: px(6.0), min_pane: px(80.0), band: px(24.0) }
 }
 
 fn offset(r: Rect, by: Rect) -> Rect {

@@ -90,7 +90,7 @@ mod tests {
     fn hit_close_box_before_tab() {
         let g = group(1000, vec![7, 8]);
         let close = tab_rects(&g, 1.0)[0].2;
-        let c = Computed { groups: vec![g], splitters: vec![] };
+        let c = Computed { groups: vec![g], splitters: vec![], ..Default::default() };
         assert_eq!(frame_hit(&c, Point { x: close.x + 2, y: close.y + 2 }, 1.0), FrameHit::TabClose(7));
         assert_eq!(frame_hit(&c, Point { x: 12, y: 22 }, 1.0), FrameHit::Tab(7));
         assert_eq!(frame_hit(&c, Point { x: 215, y: 22 }, 1.0), FrameHit::Tab(8));
@@ -107,6 +107,7 @@ mod tests {
                 rect: Rect::new(100, 0, 6, 400),
                 orientation: Orientation::Horizontal,
             }],
+            ..Default::default()
         };
         assert_eq!(frame_hit(&c, Point { x: 102, y: 50 }, 1.0), FrameHit::Splitter(id));
         assert_eq!(frame_hit(&c, Point { x: 50, y: 50 }, 1.0), FrameHit::None);

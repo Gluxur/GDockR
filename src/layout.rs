@@ -34,6 +34,8 @@ pub struct Metrics {
     pub tab_strip_h: i32,
     pub splitter: i32,
     pub min_pane: i32,
+    /// Épaisseur d'une bande auto-hide (24 DIP × scale).
+    pub band: i32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,7 +44,7 @@ pub struct SplitterId {
     pub index: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct GroupGeom {
     pub id: GroupId,
     pub strip: Rect,
@@ -59,9 +61,29 @@ pub struct SplitterGeom {
 }
 
 #[derive(Clone, Debug)]
+pub struct BandGeom {
+    pub side: Side,
+    pub rect: Rect,
+    pub groups: Vec<(GroupId, Vec<SlotId>)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PanelGeom {
+    pub side: Side,
+    /// strip + content + slots + active du groupe auto-hide ouvert.
+    pub group: GroupGeom,
+    /// Bord intérieur (épaisseur `m.splitter`), à l'extérieur du panneau, dans `inner`.
+    pub grip: Rect,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Computed {
     pub groups: Vec<GroupGeom>,
     pub splitters: Vec<SplitterGeom>,
+    pub bands: Vec<BandGeom>,
+    pub panel: Option<PanelGeom>,
+    /// Client moins les bandes auto-hide ; zone de l'arbre.
+    pub inner: Rect,
 }
 
 impl Side {
@@ -90,10 +112,60 @@ enum Node {
     Split { orientation: Orientation, children: Vec<Node>, ratios: Vec<f32> },
 }
 
+/// Groupe réduit en bande sur un bord du cadre.
+#[derive(Clone, Debug)]
+struct AutoHide {
+    side: Side,
+    group: Group,
+    /// Où le remettre au pin : (groupe voisin, côté de ce voisin).
+    anchor: Option<(GroupId, Side)>,
+    /// Épaisseur du panneau / axe de `inner`.
+    ratio: f32,
+}
+
 #[derive(Default)]
 pub struct Layout {
     root: Option<Node>,
     next_group: GroupId,
+    autohide: Vec<AutoHide>,
+    /// Groupe auto-hide dont le panneau est ouvert.
+    panel: Option<GroupId>,
+}
+
+/// Bord du cadre le plus proche du centre de `r` (distances normalisées par axe ;
+/// égalité : Left, Right, Top, Bottom).
+pub fn nearest_side(r: Rect, client: Rect) -> Side {
+    let c = r.center();
+    let w = client.w.max(1) as f64;
+    let h = client.h.max(1) as f64;
+    let cands = [
+        (Side::Left, (c.x - client.x) as f64 / w),
+        (Side::Right, (client.x + client.w - c.x) as f64 / w),
+        (Side::Top, (c.y - client.y) as f64 / h),
+        (Side::Bottom, (client.y + client.h - c.y) as f64 / h),
+    ];
+    let mut best = cands[0];
+    for c in &cands[1..] {
+        if c.1 < best.1 {
+            best = *c;
+        }
+    }
+    best.0
+}
+
+fn intersect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.w).min(b.x + b.w);
+    let y1 = (a.y + a.h).min(b.y + b.h);
+    Rect::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
+}
+
+/// Épaisseur du panneau (px) pour un ratio donné sur un axe de `axis` px.
+fn panel_thickness(ratio: f64, axis: i32, m: &Metrics) -> i32 {
+    let max80 = (0.8 * axis as f64).round() as i32;
+    let t = ((ratio * axis as f64).round() as i32).max(m.min_pane).min(max80);
+    t.max(0).min(axis.max(0))
 }
 
 fn find_path(node: &Node, gid: GroupId, path: &mut Vec<usize>) -> bool {
@@ -290,11 +362,11 @@ fn compute_node(node: &Node, rect: Rect, m: &Metrics, path: &mut Vec<usize>, out
 
 impl Layout {
     pub fn new() -> Self {
-        Layout { root: None, next_group: 1 }
+        Layout { root: None, next_group: 1, autohide: Vec::new(), panel: None }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.root.is_none()
+        self.root.is_none() && self.autohide.is_empty()
     }
 
     fn new_group(&mut self, slot: SlotId) -> Node {
@@ -387,12 +459,34 @@ impl Layout {
     }
 
     pub fn remove(&mut self, slot: SlotId) -> bool {
-        let Some(root) = self.root.as_mut() else { return false };
-        let (found, empty) = remove_in(root, slot);
-        if empty {
-            self.root = None;
+        if let Some(root) = self.root.as_mut() {
+            let (found, empty) = remove_in(root, slot);
+            if empty {
+                self.root = None;
+            }
+            if found {
+                return true;
+            }
         }
-        found
+        let Some(i) = self.autohide.iter().position(|a| a.group.slots.contains(&slot)) else {
+            return false;
+        };
+        let a = &mut self.autohide[i];
+        let idx = a.group.slots.iter().position(|&s| s == slot).unwrap();
+        a.group.slots.remove(idx);
+        if a.group.slots.is_empty() {
+            let gid = a.group.id;
+            self.autohide.remove(i);
+            if self.panel == Some(gid) {
+                self.panel = None;
+            }
+        } else {
+            if idx < a.group.active {
+                a.group.active -= 1;
+            }
+            a.group.active = a.group.active.min(a.group.slots.len() - 1);
+        }
+        true
     }
 
     pub fn activate(&mut self, slot: SlotId) {
@@ -400,6 +494,10 @@ impl Layout {
             && let Some(g) = find_group_mut(root, &|g| g.slots.contains(&slot))
         {
             g.active = g.slots.iter().position(|&s| s == slot).unwrap();
+            return;
+        }
+        if let Some(a) = self.autohide.iter_mut().find(|a| a.group.slots.contains(&slot)) {
+            a.group.active = a.group.slots.iter().position(|&s| s == slot).unwrap();
         }
     }
 
@@ -410,7 +508,10 @@ impl Layout {
                 Node::Split { children, .. } => children.iter().find_map(|c| go(c, slot)),
             }
         }
-        self.root.as_ref().and_then(|r| go(r, slot))
+        self.root
+            .as_ref()
+            .and_then(|r| go(r, slot))
+            .or_else(|| self.autohide.iter().find(|a| a.group.slots.contains(&slot)).map(|a| a.group.id))
     }
 
     pub fn slots(&self) -> Vec<SlotId> {
@@ -418,15 +519,202 @@ impl Layout {
         if let Some(r) = &self.root {
             collect_slots(r, &mut v);
         }
+        for a in &self.autohide {
+            v.extend(a.group.slots.iter().copied());
+        }
         v
     }
 
+    pub fn is_autohidden(&self, slot: SlotId) -> bool {
+        self.autohide.iter().any(|a| a.group.slots.contains(&slot))
+    }
+
+    /// (bandes, inner) pour un client donné.
+    fn regions(&self, client: Rect, m: &Metrics) -> (Vec<BandGeom>, Rect) {
+        let has = |s: Side| self.autohide.iter().any(|a| a.side == s);
+        let top = if has(Side::Top) { m.band.min(client.h.max(0)) } else { 0 };
+        let bottom = if has(Side::Bottom) { m.band.min((client.h - top).max(0)) } else { 0 };
+        let left = if has(Side::Left) { m.band.min(client.w.max(0)) } else { 0 };
+        let right = if has(Side::Right) { m.band.min((client.w - left).max(0)) } else { 0 };
+        let mid_y = client.y + top;
+        let mid_h = (client.h - top - bottom).max(0);
+        let rect_of = |s: Side| match s {
+            Side::Top => Rect::new(client.x, client.y, client.w.max(0), top),
+            Side::Bottom => Rect::new(client.x, client.y + client.h - bottom, client.w.max(0), bottom),
+            Side::Left => Rect::new(client.x, mid_y, left, mid_h),
+            Side::Right => Rect::new(client.x + client.w - right, mid_y, right, mid_h),
+        };
+        let mut bands = Vec::new();
+        for side in [Side::Top, Side::Bottom, Side::Left, Side::Right] {
+            if !has(side) {
+                continue;
+            }
+            let groups = self
+                .autohide
+                .iter()
+                .filter(|a| a.side == side)
+                .map(|a| (a.group.id, a.group.slots.clone()))
+                .collect();
+            bands.push(BandGeom { side, rect: rect_of(side), groups });
+        }
+        let inner = Rect::new(client.x + left, client.y + top, (client.w - left - right).max(0), mid_h);
+        (bands, inner)
+    }
+
     pub fn compute(&self, client: Rect, m: &Metrics) -> Computed {
-        let mut out = Computed { groups: Vec::new(), splitters: Vec::new() };
+        let (bands, inner) = self.regions(client, m);
+        let mut out = Computed { bands, inner, ..Default::default() };
         if let Some(root) = &self.root {
-            compute_node(root, client, m, &mut Vec::new(), &mut out);
+            compute_node(root, inner, m, &mut Vec::new(), &mut out);
+        }
+        if let Some(gid) = self.panel
+            && let Some(a) = self.autohide.iter().find(|a| a.group.id == gid)
+        {
+            let horiz = matches!(a.side, Side::Left | Side::Right);
+            let axis = if horiz { inner.w } else { inner.h };
+            let t = panel_thickness(a.ratio as f64, axis, m);
+            let r = match a.side {
+                Side::Left => Rect::new(inner.x, inner.y, t, inner.h),
+                Side::Right => Rect::new(inner.x + inner.w - t, inner.y, t, inner.h),
+                Side::Top => Rect::new(inner.x, inner.y, inner.w, t),
+                Side::Bottom => Rect::new(inner.x, inner.y + inner.h - t, inner.w, t),
+            };
+            let grip = match a.side {
+                Side::Left => Rect::new(r.x + r.w, r.y, m.splitter, r.h),
+                Side::Right => Rect::new(r.x - m.splitter, r.y, m.splitter, r.h),
+                Side::Top => Rect::new(r.x, r.y + r.h, r.w, m.splitter),
+                Side::Bottom => Rect::new(r.x, r.y - m.splitter, r.w, m.splitter),
+            };
+            let strip_h = m.tab_strip_h.min(r.h);
+            out.panel = Some(PanelGeom {
+                side: a.side,
+                group: GroupGeom {
+                    id: a.group.id,
+                    strip: Rect::new(r.x, r.y, r.w, strip_h),
+                    content: Rect::new(r.x, r.y + strip_h, r.w, (r.h - strip_h).max(0)),
+                    slots: a.group.slots.clone(),
+                    active: a.group.active,
+                },
+                grip: intersect(grip, inner),
+            });
         }
         out
+    }
+
+    /// Réduit le groupe en bande sur le bord le plus proche. `None` si le groupe n'est pas dans l'arbre.
+    pub fn unpin(&mut self, group: GroupId, client: Rect, m: &Metrics) -> Option<Side> {
+        let c = self.compute(client, m);
+        let geom = c.groups.iter().find(|g| g.id == group)?;
+        let rect = Rect::new(geom.strip.x, geom.strip.y, geom.strip.w, geom.strip.h + geom.content.h);
+        let side = nearest_side(rect, client);
+        let ratio = match side {
+            Side::Left | Side::Right => geom.content.w as f64 / c.inner.w.max(1) as f64,
+            Side::Top | Side::Bottom => (geom.strip.h + geom.content.h) as f64 / c.inner.h.max(1) as f64,
+        } as f32;
+        let slots = geom.slots.clone();
+        let active = geom.active;
+
+        let root = self.root.as_ref()?;
+        let mut path = Vec::new();
+        if !find_path(root, group, &mut path) {
+            return None;
+        }
+        let anchor = path.split_last().and_then(|(&idx, parent)| {
+            let mut n = root;
+            for &i in parent {
+                if let Node::Split { children, .. } = n {
+                    n = &children[i];
+                }
+            }
+            let Node::Split { orientation, children, .. } = n else { return None };
+            let horiz = *orientation == Orientation::Horizontal;
+            if idx + 1 < children.len() {
+                Some((first_group(&children[idx + 1]), if horiz { Side::Left } else { Side::Top }))
+            } else if idx > 0 {
+                Some((first_group(&children[idx - 1]), if horiz { Side::Right } else { Side::Bottom }))
+            } else {
+                None
+            }
+        });
+
+        for &s in &slots {
+            let root = self.root.as_mut()?;
+            let (_, empty) = remove_in(root, s);
+            if empty {
+                self.root = None;
+            }
+        }
+        self.autohide.push(AutoHide { side, group: Group { id: group, slots, active }, anchor, ratio });
+        Some(side)
+    }
+
+    /// Remet un groupe auto-hide dans l'arbre (même `GroupId`). Ferme le panneau s'il était ouvert.
+    pub fn pin(&mut self, group: GroupId) -> bool {
+        let Some(i) = self.autohide.iter().position(|a| a.group.id == group) else {
+            return false;
+        };
+        let a = self.autohide.remove(i);
+        if self.panel == Some(group) {
+            self.panel = None;
+        }
+        let first = a.group.slots[0];
+        let target = match a.anchor {
+            Some((anchor, side))
+                if self.root.as_ref().is_some_and(|r| find_path(r, anchor, &mut Vec::new())) =>
+            {
+                DropTarget::Group { group: anchor, side: Some(side) }
+            }
+            _ if self.root.is_some() => DropTarget::FrameEdge(a.side),
+            _ => DropTarget::Root,
+        };
+        self.dock(first, target);
+        // Le groupe créé par `dock` reprend l'identifiant d'origine.
+        if let Some(g) = find_group_mut(self.root.as_mut().unwrap(), &|g| g.slots.contains(&first)) {
+            g.id = group;
+        }
+        for &s in &a.group.slots[1..] {
+            self.dock(s, DropTarget::Group { group, side: None });
+        }
+        if let Some(g) = find_group_mut(self.root.as_mut().unwrap(), &|g| g.id == group) {
+            g.active = a.group.active.min(g.slots.len() - 1);
+        }
+        true
+    }
+
+    pub fn open_panel(&mut self, slot: SlotId) -> bool {
+        let Some(a) = self.autohide.iter_mut().find(|a| a.group.slots.contains(&slot)) else {
+            return false;
+        };
+        a.group.active = a.group.slots.iter().position(|&s| s == slot).unwrap();
+        self.panel = Some(a.group.id);
+        true
+    }
+
+    pub fn close_panel(&mut self) {
+        self.panel = None;
+    }
+
+    pub fn open_panel_slot(&self) -> Option<SlotId> {
+        let gid = self.panel?;
+        let a = self.autohide.iter().find(|a| a.group.id == gid)?;
+        a.group.slots.get(a.group.active).copied()
+    }
+
+    pub fn set_panel_extent(&mut self, pos_px: i32, client: Rect, m: &Metrics) {
+        let Some(gid) = self.panel else { return };
+        let (_, inner) = self.regions(client, m);
+        let Some(a) = self.autohide.iter_mut().find(|a| a.group.id == gid) else { return };
+        let (dist, axis) = match a.side {
+            Side::Left => (pos_px - inner.x, inner.w),
+            Side::Right => (inner.x + inner.w - pos_px, inner.w),
+            Side::Top => (pos_px - inner.y, inner.h),
+            Side::Bottom => (inner.y + inner.h - pos_px, inner.h),
+        };
+        if axis <= 0 {
+            return;
+        }
+        let t = panel_thickness(dist as f64 / axis as f64, axis, m);
+        a.ratio = (t as f64 / axis as f64) as f32;
     }
 
     pub fn drag_splitter(&mut self, id: &SplitterId, pos_px: i32, client: Rect, m: &Metrics) {
@@ -472,7 +760,7 @@ impl Layout {
 mod tests {
     use super::*;
 
-    const M: Metrics = Metrics { tab_strip_h: 30, splitter: 6, min_pane: 80 };
+    const M: Metrics = Metrics { tab_strip_h: 30, splitter: 6, min_pane: 80, band: 24 };
 
     fn g(l: &Layout, slot: SlotId) -> GroupId {
         l.group_of(slot).unwrap()
@@ -595,5 +883,152 @@ mod tests {
         for s in &c.splitters {
             assert!(s.rect.w >= 0 && s.rect.h >= 0);
         }
+    }
+
+    fn two_groups() -> (Layout, Rect) {
+        let mut l = Layout::new();
+        l.dock(1, DropTarget::Root);
+        l.dock(2, DropTarget::Group { group: g(&l, 1), side: Some(Side::Right) });
+        (l, Rect::new(0, 0, 1006, 800))
+    }
+
+    #[test]
+    fn nearest_side_picks_closest_edge_with_tie_order() {
+        let c = Rect::new(0, 0, 1000, 800);
+        assert_eq!(nearest_side(Rect::new(0, 0, 200, 800), c), Side::Left);
+        assert_eq!(nearest_side(Rect::new(800, 0, 200, 800), c), Side::Right);
+        assert_eq!(nearest_side(Rect::new(0, 0, 1000, 100), c), Side::Top);
+        assert_eq!(nearest_side(Rect::new(0, 700, 1000, 100), c), Side::Bottom);
+        assert_eq!(nearest_side(Rect::new(0, 0, 1000, 800), c), Side::Left);
+    }
+
+    #[test]
+    fn unpin_left_group_reserves_left_band() {
+        let (mut l, client) = two_groups();
+        let g1 = g(&l, 1);
+        assert_eq!(l.unpin(g1, client, &M), Some(Side::Left));
+        let c = l.compute(client, &M);
+        assert_eq!(c.bands.len(), 1);
+        assert_eq!(c.bands[0].side, Side::Left);
+        assert_eq!(c.bands[0].rect, Rect::new(0, 0, 24, 800));
+        assert_eq!(c.inner, Rect::new(24, 0, 982, 800));
+        assert_eq!(c.groups.len(), 1);
+        assert_eq!((c.groups[0].content.x, c.groups[0].content.w), (24, 982));
+    }
+
+    #[test]
+    fn open_panel_uses_saved_ratio() {
+        let (mut l, client) = two_groups();
+        let g1 = g(&l, 1);
+        l.unpin(g1, client, &M);
+        assert!(l.open_panel(1));
+        let p = l.compute(client, &M).panel.unwrap();
+        assert_eq!(p.side, Side::Left);
+        assert_eq!(p.group.strip, Rect::new(24, 0, 488, 30));
+        assert_eq!(p.grip, Rect::new(512, 0, 6, 800));
+        assert_eq!(l.open_panel_slot(), Some(1));
+    }
+
+    #[test]
+    fn pin_restores_next_to_anchor() {
+        let (mut l, client) = two_groups();
+        let g1 = g(&l, 1);
+        l.unpin(g1, client, &M);
+        l.open_panel(1);
+        assert!(l.pin(g1));
+        let c = l.compute(client, &M);
+        assert_eq!(c.groups.len(), 2);
+        assert!(c.bands.is_empty());
+        assert!(c.panel.is_none());
+        let a = c.groups.iter().find(|x| x.id == g1).unwrap();
+        let b = c.groups.iter().find(|x| x.slots == vec![2]).unwrap();
+        assert!(a.content.x < b.content.x);
+    }
+
+    #[test]
+    fn pin_without_anchor_uses_frame_edge() {
+        let mut l = Layout::new();
+        l.dock(1, DropTarget::Root);
+        l.dock(2, DropTarget::Group { group: g(&l, 1), side: Some(Side::Bottom) });
+        let client = Rect::new(0, 0, 1000, 806);
+        let g1 = g(&l, 1);
+        l.unpin(g1, client, &M);
+        l.remove(2);
+        assert!(l.pin(g1));
+        let c = l.compute(client, &M);
+        assert_eq!(c.groups.len(), 1);
+        assert!(c.bands.is_empty());
+    }
+
+    #[test]
+    fn unpin_last_group_keeps_band_and_root_dock_works() {
+        let mut l = Layout::new();
+        l.dock(1, DropTarget::Root);
+        let client = Rect::new(0, 0, 1000, 800);
+        let g1 = g(&l, 1);
+        assert!(l.unpin(g1, client, &M).is_some());
+        assert!(!l.is_empty());
+        l.dock(5, DropTarget::Root);
+        let c = l.compute(client, &M);
+        assert_eq!(c.groups.len(), 1);
+        assert_eq!(c.bands.len(), 1);
+        assert!(!l.is_empty());
+    }
+
+    #[test]
+    fn removing_last_autohide_slot_drops_band() {
+        let mut l = Layout::new();
+        l.dock(1, DropTarget::Root);
+        l.dock(2, DropTarget::Group { group: g(&l, 1), side: None });
+        let client = Rect::new(0, 0, 1000, 800);
+        let g1 = g(&l, 1);
+        l.unpin(g1, client, &M);
+        l.open_panel(2);
+        assert!(l.remove(1));
+        assert!(l.remove(2));
+        let c = l.compute(client, &M);
+        assert!(c.bands.is_empty());
+        assert!(c.panel.is_none());
+        assert!(l.is_empty());
+    }
+
+    #[test]
+    fn open_panel_in_tiny_client_never_negative() {
+        let (mut l, client) = two_groups();
+        let g1 = g(&l, 1);
+        l.unpin(g1, client, &M);
+        l.open_panel(1);
+        let c = l.compute(Rect::new(0, 0, 50, 20), &M);
+        let p = c.panel.unwrap();
+        let mut rs = vec![c.inner, p.grip, p.group.strip, p.group.content];
+        rs.extend(c.bands.iter().map(|b| b.rect));
+        rs.extend(c.groups.iter().flat_map(|g| [g.strip, g.content]));
+        for r in rs {
+            assert!(r.w >= 0 && r.h >= 0, "{r:?}");
+        }
+    }
+
+    #[test]
+    fn set_panel_extent_clamps_to_80_percent() {
+        let (mut l, client) = two_groups();
+        let g1 = g(&l, 1);
+        l.unpin(g1, client, &M);
+        l.open_panel(1);
+        l.set_panel_extent(1006, client, &M);
+        let p = l.compute(client, &M).panel.unwrap();
+        assert_eq!(p.group.strip.w, (0.8f64 * 982.0).round() as i32);
+        l.set_panel_extent(0, client, &M);
+        assert_eq!(l.compute(client, &M).panel.unwrap().group.strip.w, 80);
+    }
+
+    #[test]
+    fn group_of_and_slots_cover_autohidden() {
+        let (mut l, client) = two_groups();
+        let g1 = g(&l, 1);
+        l.unpin(g1, client, &M);
+        assert_eq!(l.group_of(1), Some(g1));
+        assert!(l.slots().contains(&1));
+        assert!(l.is_autohidden(1));
+        assert!(!l.is_autohidden(2));
     }
 }

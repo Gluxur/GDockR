@@ -123,7 +123,7 @@ mod tests {
     use super::*;
     use crate::layout::{GroupGeom, Layout, Metrics};
 
-    const M: Metrics = Metrics { tab_strip_h: 30, splitter: 6, min_pane: 80 };
+    const M: Metrics = Metrics { tab_strip_h: 30, splitter: 6, min_pane: 80, band: 24 };
 
     fn one_group(client: Rect) -> (Computed, u32) {
         let mut l = Layout::new();
@@ -182,6 +182,7 @@ mod tests {
                 active: 0,
             }],
             splitters: vec![],
+            ..Default::default()
         };
         let r = preview_rect(DropTarget::Group { group: 7, side: Some(Side::Left) }, &c, client);
         assert_eq!(r, Rect::new(100, 130, 500, 770));
@@ -190,7 +191,7 @@ mod tests {
     #[test]
     fn preview_frame_edge_right_quarter() {
         let client = Rect::new(0, 0, 1000, 800);
-        let c = Computed { groups: vec![], splitters: vec![] };
+        let c = Computed { groups: vec![], splitters: vec![], ..Default::default() };
         let r = preview_rect(DropTarget::FrameEdge(Side::Right), &c, client);
         assert_eq!(r, Rect::new(750, 0, 250, 800));
     }
