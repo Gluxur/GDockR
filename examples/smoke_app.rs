@@ -305,7 +305,12 @@ fn wait_until(secs: u64, mut f: impl FnMut() -> bool) -> bool {
 fn launch_dummy() -> HWND {
     let exe = std::env::current_exe().unwrap().with_file_name("dummy_win.exe");
     assert!(exe.exists(), "missing {} (cargo build --release --examples)", exe.display());
-    let cmd = vec![exe.to_string_lossy().into_owned(), "Smoke dummy (own process)".into()];
+    // SMOKE_DUMMY_ICON=class|seticon: the dummy shows an icon (tab icon check); the
+    // in-process test window never has one (exe fallback, no icon in the smoke exe).
+    let mut cmd = vec![exe.to_string_lossy().into_owned(), "Smoke dummy (own process)".into()];
+    if let Ok(mode) = std::env::var("SMOKE_DUMMY_ICON") {
+        cmd.push(format!("--icon={mode}"));
+    }
     let spec = Spec { name: "Dummy", cmd, class: "SmokeDummy", title_contains: None };
     let app = launch(&spec).expect("dummy window");
     // Away from the frame centre so the caption is reachable.
@@ -642,6 +647,9 @@ fn main() {
     let testw = create_test_window();
     if dock_both(frame, dummy, testw) {
         report_memory(app.id(), "right after the 2 docking drags");
+        raise(frame);
+        park_cursor_off(frame);
+        shot(frame, "a-tabs");
         pump(3000);
         report_memory(app.id(), "idle, 2 docked windows");
         unsafe {

@@ -188,6 +188,7 @@ impl AppState {
                         title: slot.map(|s| s.title.clone()).unwrap_or_default(),
                         active: i == g.active,
                         empty: slot.is_none_or(|s| s.hwnd.is_none()),
+                        icon: self.icon(id),
                     }
                 })
                 .collect(),
@@ -196,12 +197,11 @@ impl AppState {
         }
     }
 
-    pub(super) fn scene(&self) -> Scene {
-        let computed = self.ctl.computed();
+    pub(super) fn scene(&self, computed: &Computed) -> Scene {
         Scene {
             groups: computed.groups.iter().map(|g| self.group_view(g, true)).collect(),
             splitters: computed.splitters.iter().map(|s| s.rect).collect(),
-            bands: self.band_views(&computed),
+            bands: self.band_views(computed),
         }
     }
 
@@ -220,6 +220,7 @@ impl AppState {
                         rect,
                         title: self.ctl.slot(id).map(|s| s.title.clone()).unwrap_or_default(),
                         open: open == Some(id),
+                        icon: self.icon(id),
                     })
                     .collect(),
             })
@@ -243,6 +244,7 @@ impl AppState {
     /// otherwise; bands and header repainted when what they show changes.
     pub(super) fn sync_chrome(&mut self) {
         let computed = self.ctl.computed();
+        self.sync_icons(&computed);
         let open = open_slot(&computed);
         let panel = computed.panel.as_ref().filter(|_| !self.frame.2 && !self.ctl.is_closing());
         let view = panel.map(|p| self.header_view(p));

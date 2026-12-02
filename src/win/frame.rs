@@ -16,10 +16,12 @@
 mod panel;
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -31,7 +33,7 @@ use windows::core::{PCWSTR, w};
 use super::attrs::{read_attrs, window_title};
 use super::ops_win32::{Win32Ops, frame_bounds, window_rect};
 use super::overlay::Overlay;
-use super::render::Renderer;
+use super::render::{Renderer, TabIcon};
 use panel::PanelChrome;
 use super::tracker::{self, TrackEvent, Tracker, WM_TRACK};
 use super::tray::{self, Tray, WM_TRAY};
@@ -41,7 +43,7 @@ use crate::config::{DRAG_DETECT, DragDetect, HIDE_MODE};
 use crate::controller::Controller;
 use crate::framehit::{FrameHit, PanelHit, frame_hit, panel_hit};
 use crate::geom::{Point, Rect};
-use crate::layout::{GroupId, Orientation, Side, SlotId, SplitterId};
+use crate::layout::{Computed, GroupId, Orientation, Side, SlotId, SplitterId};
 use crate::ops::Hwnd;
 use crate::safety::journal_path;
 
@@ -102,6 +104,9 @@ struct AppState {
     chrome: Option<PanelChrome>,
     /// Band tab under the cursor while the hover timer runs.
     hover: Option<SlotId>,
+    /// Application icon per slot, fetched once per docked window (`icon.rs`); the key
+    /// window is the one it was fetched for (`None` result cached too: no retry).
+    icons: HashMap<SlotId, (Hwnd, Option<TabIcon>)>,
     _tracker: Tracker,
     our_pid: u32,
     mouse: Mouse,
@@ -504,11 +509,38 @@ impl AppState {
 
     // ---- painting ----------------------------------------------------------
 
+    /// Fetches the icon of every newly docked window; forgets removed slots. A slot whose
+    /// window is gone keeps its icon (greyed tab).
+    pub(super) fn sync_icons(&mut self, c: &Computed) {
+        let slots: HashSet<SlotId> = c
+            .groups
+            .iter()
+            .flat_map(|g| g.slots.iter())
+            .chain(c.bands.iter().flat_map(|b| b.groups.iter().flat_map(|(_, s)| s.iter())))
+            .chain(c.panel.iter().flat_map(|p| p.group.slots.iter()))
+            .copied()
+            .collect();
+        self.icons.retain(|s, _| slots.contains(s));
+        let large = self.scale() > 1.0;
+        for s in slots {
+            let Some(h) = self.ctl.slot(s).and_then(|x| x.hwnd) else { continue };
+            if self.icons.get(&s).is_none_or(|(w, _)| *w != h) {
+                self.icons.insert(s, (h, super::icon::fetch(h, large)));
+            }
+        }
+    }
+
+    pub(super) fn icon(&self, s: SlotId) -> Option<TabIcon> {
+        self.icons.get(&s).and_then(|(_, i)| i.clone())
+    }
+
     fn paint(&mut self) {
         unsafe {
             let mut ps = PAINTSTRUCT::default();
             BeginPaint(self.hwnd, &mut ps);
-            let scene = self.scene();
+            let computed = self.ctl.computed();
+            self.sync_icons(&computed);
+            let scene = self.scene(&computed);
             let scale = self.scale();
             if let Some(r) = &mut self.renderer {
                 r.render(self.hwnd, &scene, scale);
@@ -789,6 +821,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 /// Returns the process exit code.
 pub fn run(panic_test: bool) -> i32 {
     unsafe {
+        // WIC (tab icons) and the shell need COM on this (UI) thread.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let Ok(module) = GetModuleHandleW(None) else { return 1 };
         let inst: HINSTANCE = module.into();
         let wc = WNDCLASSEXW {
@@ -838,6 +872,7 @@ pub fn run(panic_test: bool) -> i32 {
             renderer: Renderer::new().ok(),
             chrome: PanelChrome::create(hwnd),
             hover: None,
+            icons: HashMap::new(),
             _tracker: tracker::start_tracker(hwnd),
             our_pid: GetCurrentProcessId(),
             mouse: Mouse::Idle,

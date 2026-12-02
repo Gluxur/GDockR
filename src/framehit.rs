@@ -50,6 +50,50 @@ pub fn tab_rects(g: &GroupGeom, scale: f32) -> Vec<(SlotId, Rect, Rect)> {
         .collect()
 }
 
+/// Application icon side in a tab (DIP).
+pub const TAB_ICON_DIP: f32 = 16.0;
+
+fn dip(v: f32, scale: f32) -> i32 {
+    (v * scale).round() as i32
+}
+
+/// Icon and title rects of a horizontal tab whose title area ends at `text_end`
+/// (strip tab: close box - 4 DIP; band tab: right edge - 8 DIP). Without an icon the
+/// title starts 8 DIP in (historical layout); with one, the icon (16 DIP, vertically
+/// centred) starts 6 DIP in and the title 4 DIP after it. An icon that does not fit
+/// before `text_end` is dropped.
+pub fn tab_content(tab: Rect, text_end: i32, has_icon: bool, scale: f32) -> (Option<Rect>, Rect) {
+    let size = dip(TAB_ICON_DIP, scale);
+    let icon = Rect::new(tab.x + dip(6.0, scale), tab.y + (tab.h - size) / 2, size, size);
+    if has_icon && icon.x + icon.w <= text_end {
+        let x = icon.x + icon.w + dip(4.0, scale);
+        return (Some(icon), Rect::new(x, tab.y, text_end - x, tab.h));
+    }
+    let x = tab.x + dip(8.0, scale);
+    (None, Rect::new(x, tab.y, text_end - x, tab.h))
+}
+
+/// Icon and title rects of a band tab. Horizontal band: as `tab_content`. Vertical band
+/// (left/right): the icon stays upright at the top of the tab (6 DIP in, centred across);
+/// the returned title box is in UNROTATED coordinates: a (h x w) box centred on the tab,
+/// to be drawn rotated 90 degrees clockwise around the tab centre (its left edge lands on
+/// the tab's top edge), starting after the icon.
+pub fn band_tab_content(r: Rect, vertical: bool, has_icon: bool, scale: f32) -> (Option<Rect>, Rect) {
+    let pad = dip(8.0, scale);
+    if !vertical {
+        return tab_content(r, r.x + r.w - pad, has_icon, scale);
+    }
+    let size = dip(TAB_ICON_DIP, scale);
+    let icon = Rect::new(r.x + (r.w - size) / 2, r.y + dip(6.0, scale), size, size);
+    let (icon, start) = if has_icon && icon.y + icon.h <= r.y + r.h - pad {
+        (Some(icon), dip(6.0, scale) + size + dip(4.0, scale))
+    } else {
+        (None, pad)
+    };
+    let c = r.center();
+    (icon, Rect::new(c.x - r.h / 2 + start, c.y - r.w / 2, r.h - start - pad, r.w))
+}
+
 pub fn band_tab_rects(b: &BandGeom, scale: f32) -> Vec<(SlotId, Rect)> {
     let slots: Vec<SlotId> = b.groups.iter().flat_map(|(_, s)| s.iter().copied()).collect();
     let n = slots.len() as i32;
@@ -222,6 +266,62 @@ mod tests {
         assert_eq!(frame_hit(&c, Point { x: pin.x + 2, y: pin.y + 2 }, 1.0), FrameHit::Pin(1));
         assert_eq!(frame_hit(&c, Point { x: 5, y: 110 }, 1.0), FrameHit::BandTab(40));
         assert_eq!(frame_hit(&c, Point { x: 5, y: 300 }, 1.0), FrameHit::BandTab(41));
+    }
+
+    #[test]
+    fn tab_content_without_icon_is_the_historical_layout() {
+        let tab = Rect::new(10, 20, 200, 30);
+        // Strip tab: title from x + 8 to close.x - 4 (close at 190 -> text_end 186).
+        assert_eq!(tab_content(tab, 186, false, 1.0), (None, Rect::new(18, 20, 168, 30)));
+        assert_eq!(tab_content(tab, 186, false, 1.5), (None, Rect::new(22, 20, 164, 30)));
+    }
+
+    #[test]
+    fn tab_content_icon_left_of_title() {
+        let tab = Rect::new(10, 20, 200, 30);
+        let (icon, text) = tab_content(tab, 186, true, 1.0);
+        assert_eq!(icon, Some(Rect::new(16, 27, 16, 16)));
+        assert_eq!(text, Rect::new(36, 20, 150, 30));
+        // 1.5: icon 24 px, 9 px in, centred in 45 px; title 6 px after it.
+        let tab = Rect::new(0, 0, 300, 45);
+        let (icon, text) = tab_content(tab, 270, true, 1.5);
+        assert_eq!(icon, Some(Rect::new(9, 10, 24, 24)));
+        assert_eq!(text, Rect::new(39, 0, 231, 45));
+    }
+
+    #[test]
+    fn tab_content_drops_icon_that_does_not_fit() {
+        let tab = Rect::new(0, 0, 20, 30);
+        assert_eq!(tab_content(tab, 16, true, 1.0), tab_content(tab, 16, false, 1.0));
+    }
+
+    #[test]
+    fn band_tab_content_horizontal() {
+        let r = Rect::new(0, 776, 160, 24);
+        assert_eq!(band_tab_content(r, false, false, 1.0), (None, Rect::new(8, 776, 144, 24)));
+        let (icon, text) = band_tab_content(r, false, true, 1.0);
+        assert_eq!(icon, Some(Rect::new(6, 780, 16, 16)));
+        assert_eq!(text, Rect::new(26, 776, 126, 24));
+        let r = Rect::new(0, 0, 240, 36);
+        let (icon, text) = band_tab_content(r, false, true, 1.5);
+        assert_eq!(icon, Some(Rect::new(9, 6, 24, 24)));
+        assert_eq!(text, Rect::new(39, 0, 189, 36));
+    }
+
+    #[test]
+    fn band_tab_content_vertical() {
+        // Left band tab 24 x 160 at (0, 100): centre (12, 180).
+        let r = Rect::new(0, 100, 24, 160);
+        // No icon: historical box (h x w) centred, 8 px padding at both ends.
+        assert_eq!(band_tab_content(r, true, false, 1.0), (None, Rect::new(12 - 80 + 8, 180 - 12, 144, 24)));
+        let (icon, text) = band_tab_content(r, true, true, 1.0);
+        assert_eq!(icon, Some(Rect::new(4, 106, 16, 16)));
+        // Title starts 6 + 16 + 4 = 26 px from the top once rotated.
+        assert_eq!(text, Rect::new(12 - 80 + 26, 168, 160 - 26 - 8, 24));
+        let r = Rect::new(0, 0, 36, 240);
+        let (icon, text) = band_tab_content(r, true, true, 1.5);
+        assert_eq!(icon, Some(Rect::new(6, 9, 24, 24)));
+        assert_eq!(text, Rect::new(18 - 120 + 39, 120 - 18, 240 - 39 - 12, 36));
     }
 
     #[test]
