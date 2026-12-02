@@ -1,0 +1,642 @@
+//! Automated smoke test of the real app (no human hands).
+//!
+//! Usage: cargo run --example smoke_app [-- path\to\dockeverything.exe]
+//! (default: target\release\dockeverything.exe)
+//!
+//! Only touches windows it creates: one throwaway Notepad (launched here) and one
+//! test window owned by this process. Refuses to run if DockEveryThing is already running.
+//!
+//! Part A — dock + shutdown: Notepad dragged by its caption onto the Root guide, the
+//!   test window dragged onto the centre guide of the same group (2 tabs: Notepad hidden).
+//!   WM_CLOSE to the frame must close both and leave an empty journal.
+//! Part B — crash rescue: same docking, the app is killed (taskkill /F), then restarted:
+//!   both windows must be ownerless and visible again, journal empty.
+//! Part D — tab drag out of the strip (frame mouse capture path): Notepad's tab
+//!   (inactive) is pressed and dragged off the frame's strip and dropped away from any
+//!   guide: Notepad must be undocked (ownerless, visible), the test window stays docked.
+//! Part F — minimized frame + close: Notepad and a STUBBORN test window (ignores
+//!   WM_CLOSE) are docked, the frame is minimized (its owned windows are then hidden by
+//!   the system), then WM_CLOSE is posted to the frame: within 12 s Notepad must be closed
+//!   or visible, the stubborn window must be released ownerless AND visible, journal empty.
+//! Part G — minimized frame + kill: same docking, frame minimized, taskkill /F, restart:
+//!   both windows ownerless and visible (never alive-and-invisible), journal empty.
+//! Part H — startup rescue without any input (runs even on a locked session): Notepad
+//!   is given a minimized owner window of THIS process (so the system hides it, as with a
+//!   minimized frame), a journal naming it (with its real identity) is written, plus an
+//!   entry for a second test window with a WRONG pid (HWND-reuse case). Starting the app
+//!   must make Notepad ownerless + visible and leave the mismatching window untouched.
+//! Parts whose docking drag cannot run (no caption reachable, e.g. locked session) are
+//! counted as SKIPPED and the run ends INCONCLUSIVE instead of ALL PASS.
+//! Part C — panic hook (only if target\debug\dockeverything.exe exists): the debug app is
+//!   started with `--panic-test`, both windows are docked, then the "Panic test" tray
+//!   command (WM_COMMAND 3) is posted: the panic hook must release both windows.
+
+#![allow(clippy::collapsible_if, clippy::zombie_processes)]
+mod common;
+
+use std::path::PathBuf;
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use common::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::w;
+
+static FAILS: AtomicU32 = AtomicU32::new(0);
+static SKIPS: AtomicU32 = AtomicU32::new(0);
+
+fn check(ok: bool, what: &str) {
+    println!("  [{}] {what}", if ok { "PASS" } else { "FAIL" });
+    if !ok {
+        FAILS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn journal_entries() -> usize {
+    let p = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("DockEveryThing").join("state.json");
+    let Ok(s) = std::fs::read_to_string(&p) else { return 0 };
+    let v: serde_json::Value = serde_json::from_str(&s).unwrap_or_default();
+    v.get("entries").and_then(|e| e.as_object()).map_or(0, |o| o.len())
+}
+
+/// (private bytes, working set) in MB of a process, via GetProcessMemoryInfo
+/// (PROCESS_MEMORY_COUNTERS_EX: PrivateUsage / WorkingSetSize).
+fn memory_mb(pid: u32) -> Option<(f64, f64)> {
+    use windows::Win32::System::ProcessStatus::*;
+    use windows::Win32::System::Threading::*;
+    unsafe {
+        let hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+        let r = GetProcessMemoryInfo(hp, &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS, c.cb);
+        let _ = CloseHandle(hp);
+        r.ok()?;
+        let mb = |v: usize| v as f64 / (1024.0 * 1024.0);
+        Some((mb(c.PrivateUsage), mb(c.WorkingSetSize)))
+    }
+}
+
+fn report_memory(pid: u32, when: &str) {
+    match memory_mb(pid) {
+        Some((private, ws)) => {
+            println!("  MEM {when}: private bytes {private:.1} MB, working set {ws:.1} MB");
+            if private > 30.0 {
+                println!("  WARN private bytes above the 30 MB budget ({when})");
+            }
+        }
+        None => println!("  MEM {when}: unavailable"),
+    }
+}
+
+/// Process creation time (FILETIME as u64) as the app records it, 0 if unreadable.
+fn process_created(pid: u32) -> u64 {
+    use windows::Win32::System::Threading::*;
+    unsafe {
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return 0 };
+        let (mut c, mut e, mut k, mut u) = Default::default();
+        let ok = GetProcessTimes(p, &mut c, &mut e, &mut k, &mut u).is_ok();
+        let _ = CloseHandle(p);
+        let c: FILETIME = c;
+        if ok { ((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64 } else { 0 }
+    }
+}
+
+fn find_frame(pid: u32) -> Option<HWND> {
+    top_windows().into_iter().find(|&h| class_name(h) == "DockEveryThingFrame" && pid_of(h) == pid)
+}
+
+fn start_app(exe: &PathBuf) -> (Child, HWND) {
+    start_app_args(exe, &[])
+}
+
+fn start_app_args(exe: &PathBuf, args: &[&str]) -> (Child, HWND) {
+    let child = Command::new(exe).args(args).spawn().expect("spawn app");
+    let pid = child.id();
+    let t0 = Instant::now();
+    loop {
+        pump(100);
+        if let Some(h) = find_frame(pid) {
+            if unsafe { IsWindowVisible(h).as_bool() } {
+                pump(500);
+                println!("APP pid={pid} frame={} title={:?}", hx(h), title(h));
+                return (child, h);
+            }
+        }
+        assert!(t0.elapsed() < Duration::from_secs(15), "frame did not appear");
+    }
+}
+
+fn client_screen(h: HWND) -> RECT {
+    let mut r = RECT::default();
+    let mut tl = POINT::default();
+    unsafe {
+        let _ = GetClientRect(h, &mut r);
+        let _ = ClientToScreen(h, &mut tl);
+    }
+    RECT { left: tl.x, top: tl.y, right: tl.x + r.right, bottom: tl.y + r.bottom }
+}
+
+fn owner(h: HWND) -> HWND {
+    unsafe { GetWindow(h, GW_OWNER).unwrap_or_default() }
+}
+
+fn visible(h: HWND) -> bool {
+    unsafe { IsWindowVisible(h).as_bool() }
+}
+
+fn inside(inner: &RECT, outer: &RECT, tol: i32) -> bool {
+    inner.left >= outer.left - tol
+        && inner.top >= outer.top - tol
+        && inner.right <= outer.right + tol
+        && inner.bottom <= outer.bottom + tol
+}
+
+/// Root guide = client centre. Centre guide of the single group = its content centre
+/// (client minus the 30 DIP tab strip).
+fn targets(frame: HWND) -> (POINT, POINT) {
+    let c = client_screen(frame);
+    let scale = unsafe { GetDpiForWindow(frame) } as f32 / 96.0;
+    let strip = (30.0 * scale).round() as i32;
+    let root = POINT { x: c.left + (c.right - c.left) / 2, y: c.top + (c.bottom - c.top) / 2 };
+    let content_top = c.top + strip;
+    let group = POINT { x: root.x, y: content_top + (c.bottom - content_top) / 2 };
+    (root, group)
+}
+
+/// Caption drag of `h` so that the cursor is released at `to`.
+fn drag_to(h: HWND, to: POINT, threaded: bool) -> bool {
+    let Some((from, _)) = caption_point(h) else {
+        println!("  no HTCAPTION point found for {} -> part SKIPPED", hx(h));
+        SKIPS.fetch_add(1, Ordering::SeqCst);
+        return false;
+    };
+    println!("  drag {} from ({},{}) to ({},{})", hx(h), from.x, from.y, to.x, to.y);
+    if threaded {
+        drag_threaded(from, to.x - from.x, to.y - from.y, 25, 15);
+    } else {
+        drag(from, to.x - from.x, to.y - from.y, 25, 15);
+    }
+    pump(800);
+    true
+}
+
+// ---- test window owned by this process ------------------------------------
+
+unsafe extern "system" fn test_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe { DefWindowProcW(h, msg, wp, lp) }
+}
+
+/// Refuses WM_CLOSE (like an app whose "save?" prompt is never answered).
+unsafe extern "system" fn stubborn_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_CLOSE {
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(h, msg, wp, lp) }
+}
+
+fn create_stubborn_window() -> HWND {
+    unsafe {
+        let inst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(stubborn_proc),
+            hInstance: inst,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH((windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 + 1) as isize as *mut _),
+            lpszClassName: w!("SmokeStubborn"),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let wa = work_area();
+        let h = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("SmokeStubborn"),
+            w!("Smoke stubborn window"),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            wa.right - 620,
+            wa.top + 40,
+            560,
+            400,
+            None,
+            None,
+            Some(inst),
+            None,
+        )
+        .unwrap();
+        pump(400);
+        h
+    }
+}
+
+fn minimize_frame(frame: HWND) {
+    unsafe {
+        let _ = ShowWindow(frame, SW_MINIMIZE);
+    }
+    pump(800);
+    println!("  frame minimized: iconic={}", unsafe { IsIconic(frame).as_bool() });
+}
+
+fn create_test_window() -> HWND {
+    unsafe {
+        let inst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(test_proc),
+            hInstance: inst,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH((windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 + 1) as isize as *mut _),
+            lpszClassName: w!("SmokeTestTarget"),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let wa = work_area();
+        let h = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("SmokeTestTarget"),
+            w!("Smoke test window"),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            wa.right - 620,
+            wa.top + 40,
+            560,
+            400,
+            None,
+            None,
+            Some(inst),
+            None,
+        )
+        .unwrap();
+        pump(400);
+        h
+    }
+}
+
+fn wait_until(secs: u64, mut f: impl FnMut() -> bool) -> bool {
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(secs) {
+        if f() {
+            return true;
+        }
+        pump(100);
+    }
+    f()
+}
+
+fn launch_notepad() -> HWND {
+    let spec = Spec { name: "Notepad", cmd: vec!["notepad.exe".into()], class: "Notepad", title_contains: None };
+    let app = launch(&spec).expect("notepad window");
+    // Keep it away from the frame centre so the caption is reachable. Win11 Notepad may
+    // re-apply its saved placement asynchronously: re-place until it sticks.
+    let wa = work_area();
+    for _ in 0..10 {
+        unsafe {
+            let _ = SetWindowPos(app.hwnd, None, wa.left + 40, wa.top + 40, 640, 460, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        pump(700);
+        let r = window_rect(app.hwnd);
+        if r.left == wa.left + 40 && r.top == wa.top + 40 {
+            break;
+        }
+        println!("  notepad moved itself to {}, re-placing", fmt_rect(&r));
+    }
+    app.hwnd
+}
+
+/// Docks notepad (Root) then the test window (group centre). Returns success.
+fn dock_both(frame: HWND, notepad: HWND, testw: HWND) -> bool {
+    let (root, group) = targets(frame);
+    if !drag_to(notepad, root, false) {
+        return false;
+    }
+    check(owner(notepad) == frame, "notepad owned by the frame after Root drop");
+    let client = client_screen(frame);
+    let vr = visible_rect(notepad);
+    check(inside(&vr, &client, 2), &format!("notepad visible rect {} inside frame client {}", fmt_rect(&vr), fmt_rect(&client)));
+    if !drag_to(testw, group, true) {
+        return false;
+    }
+    let mut cur = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut cur);
+    }
+    println!("  after drag: test window rect {} owner {} (cursor now {},{})", fmt_rect(&visible_rect(testw)), hx(owner(testw)), cur.x, cur.y);
+    check(owner(testw) == frame, "test window owned by the frame after centre drop (tab)");
+    check(visible(testw) && !visible(notepad), "test window = active tab (visible), notepad = hidden tab");
+    check(inside(&visible_rect(testw), &client, 2), "test window inside frame client");
+    check(journal_entries() == 2, &format!("journal has 2 entries while docked (got {})", journal_entries()));
+    true
+}
+
+fn main() {
+    init_dpi();
+    let exe = std::env::args()
+        .nth(1)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"target\release\dockeverything.exe"));
+    assert!(exe.exists(), "missing {}", exe.display());
+    if top_windows().iter().any(|&h| class_name(h) == "DockEveryThingFrame") {
+        println!("ABORT: DockEveryThing is already running (not ours to touch)");
+        std::process::exit(2);
+    }
+
+    // ---------------- Part A: dock + clean shutdown ----------------
+    println!("== Part A: dock + shutdown ==");
+    let (mut app, frame) = start_app(&exe);
+    pump(2000);
+    report_memory(app.id(), "idle, nothing docked");
+    let notepad = launch_notepad();
+    let testw = create_test_window();
+    if dock_both(frame, notepad, testw) {
+        report_memory(app.id(), "right after the 2 docking drags");
+        pump(3000);
+        report_memory(app.id(), "idle, 2 docked windows");
+        unsafe {
+            let _ = PostMessageW(Some(frame), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        let t0 = Instant::now();
+        let closed = wait_until(12, || unsafe { !IsWindow(Some(notepad)).as_bool() && !IsWindow(Some(testw)).as_bool() });
+        check(closed, &format!("both docked windows closed by the frame's WM_CLOSE ({} ms)", t0.elapsed().as_millis()));
+        let exited = wait_until(12, || matches!(app.try_wait(), Ok(Some(_))));
+        check(exited, &format!("app exited ({:?})", app.try_wait().ok().flatten()));
+        check(journal_entries() == 0, "journal empty after shutdown");
+    }
+    // cleanup whatever is left of part A
+    unsafe {
+        if IsWindow(Some(notepad)).as_bool() {
+            close(&App { name: "Notepad (A)", hwnd: notepad });
+        }
+        if IsWindow(Some(testw)).as_bool() {
+            let _ = DestroyWindow(testw);
+        }
+    }
+    if !matches!(app.try_wait(), Ok(Some(_))) {
+        let _ = app.kill();
+    }
+    pump(500);
+
+    // ---------------- Part B: crash + startup rescue ----------------
+    println!("== Part B: kill + startup rescue ==");
+    let (app, frame) = start_app(&exe);
+    let notepad = launch_notepad();
+    let testw = create_test_window();
+    if dock_both(frame, notepad, testw) {
+        let out = Command::new("taskkill").args(["/F", "/PID", &app.id().to_string()]).output().unwrap();
+        println!("  taskkill: {}", String::from_utf8_lossy(&out.stdout).trim());
+        let mut app = app;
+        let _ = wait_until(5, || matches!(app.try_wait(), Ok(Some(_))));
+        pump(500);
+        check(unsafe { IsWindow(Some(notepad)).as_bool() }, "notepad still alive after the app was killed");
+        println!(
+            "  after kill: notepad owner={} visible={} | test window owner={} visible={}",
+            hx(owner(notepad)),
+            visible(notepad),
+            hx(owner(testw)),
+            visible(testw)
+        );
+        check(!visible(notepad), "inactive tab (notepad) still hidden after the kill (needs rescue)");
+        check(journal_entries() == 2, "journal still holds 2 entries after the kill");
+
+        let (mut app2, frame2) = start_app(&exe);
+        pump(500);
+        check(owner(notepad).is_invalid(), &format!("notepad owner restored to 0 (got {})", hx(owner(notepad))));
+        check(visible(notepad), "notepad visible again after the rescue");
+        check(owner(testw).is_invalid() && visible(testw), "test window ownerless and visible after the rescue");
+        check(journal_entries() == 0, "journal empty after the rescue");
+
+        close(&App { name: "Notepad (B)", hwnd: notepad });
+        unsafe {
+            let _ = DestroyWindow(testw);
+            let _ = PostMessageW(Some(frame2), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        check(wait_until(5, || matches!(app2.try_wait(), Ok(Some(_)))), "restarted app exits on WM_CLOSE (nothing docked)");
+    } else {
+        let mut app = app;
+        let _ = app.kill();
+    }
+    unsafe {
+        if IsWindow(Some(notepad)).as_bool() {
+            close(&App { name: "Notepad (B, leftover)", hwnd: notepad });
+        }
+        if IsWindow(Some(testw)).as_bool() {
+            let _ = DestroyWindow(testw);
+        }
+    }
+
+    // ---------------- Part D: tab drag out of the strip ----------------
+    println!("== Part D: tab drag out of the strip ==");
+    pump(500);
+    let (mut app, frame) = start_app(&exe);
+    let notepad = launch_notepad();
+    let testw = create_test_window();
+    if dock_both(frame, notepad, testw) {
+        let c = client_screen(frame);
+        let scale = unsafe { GetDpiForWindow(frame) } as f32 / 96.0;
+        let from = POINT { x: c.left + (40.0 * scale) as i32, y: c.top + (15.0 * scale) as i32 };
+        // Drop well inside the content but away from the centre cross and the edge guides.
+        let (_, group) = targets(frame);
+        let to = POINT { x: group.x + (220.0 * scale) as i32, y: group.y + (160.0 * scale) as i32 };
+        println!("  tab drag from ({},{}) to ({},{})", from.x, from.y, to.x, to.y);
+        drag(from, to.x - from.x, to.y - from.y, 25, 15);
+        pump(800);
+        check(owner(notepad).is_invalid(), &format!("tab drag: notepad undocked (owner {})", hx(owner(notepad))));
+        check(visible(notepad), "tab drag: notepad visible");
+        let vr = visible_rect(notepad);
+        check(
+            (vr.left - (to.x - (100.0 * scale) as i32)).abs() <= 4 && (vr.top - (to.y - (12.0 * scale) as i32)).abs() <= 4,
+            &format!("tab drag: notepad left under the cursor at {}", fmt_rect(&vr)),
+        );
+        check(owner(testw) == frame && visible(testw), "tab drag: test window still docked and visible");
+        check(journal_entries() == 1, &format!("tab drag: journal has 1 entry (got {})", journal_entries()));
+        check(unsafe { GetForegroundWindow() } == notepad, "tab drag: focus follows the undocked notepad");
+        unsafe {
+            let _ = PostMessageW(Some(frame), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        check(wait_until(12, || unsafe { !IsWindow(Some(testw)).as_bool() }), "tab drag: test window closed by frame WM_CLOSE");
+        check(wait_until(12, || matches!(app.try_wait(), Ok(Some(_)))), "tab drag: app exited");
+        check(unsafe { IsWindow(Some(notepad)).as_bool() }, "tab drag: undocked notepad NOT closed by the frame");
+        check(journal_entries() == 0, "tab drag: journal empty");
+    }
+    if !matches!(app.try_wait(), Ok(Some(_))) {
+        let _ = app.kill();
+    }
+    unsafe {
+        if IsWindow(Some(notepad)).as_bool() {
+            close(&App { name: "Notepad (D)", hwnd: notepad });
+        }
+        if IsWindow(Some(testw)).as_bool() {
+            let _ = DestroyWindow(testw);
+        }
+    }
+
+    // ---------------- Part F: minimized frame + WM_CLOSE ----------------
+    println!("== Part F: minimized frame + close ==");
+    pump(500);
+    let (mut app, frame) = start_app(&exe);
+    let notepad = launch_notepad();
+    let stub = create_stubborn_window();
+    if dock_both(frame, notepad, stub) {
+        minimize_frame(frame);
+        println!("  while minimized: notepad visible={} stubborn visible={}", visible(notepad), visible(stub));
+        unsafe {
+            let _ = PostMessageW(Some(frame), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        let t0 = Instant::now();
+        let exited = wait_until(14, || matches!(app.try_wait(), Ok(Some(_))));
+        check(exited, &format!("F: app exited ({} ms)", t0.elapsed().as_millis()));
+        pump(500);
+        let np_alive = unsafe { IsWindow(Some(notepad)).as_bool() };
+        check(!np_alive || visible(notepad), &format!("F: notepad closed or visible (alive={np_alive}, visible={})", visible(notepad)));
+        check(unsafe { IsWindow(Some(stub)).as_bool() }, "F: stubborn window survived WM_CLOSE");
+        check(owner(stub).is_invalid() && visible(stub), &format!("F: stubborn released ownerless+visible (owner {}, visible {})", hx(owner(stub)), visible(stub)));
+        check(journal_entries() == 0, "F: journal empty");
+    }
+    if !matches!(app.try_wait(), Ok(Some(_))) {
+        let _ = app.kill();
+    }
+    unsafe {
+        if IsWindow(Some(notepad)).as_bool() {
+            close(&App { name: "Notepad (F)", hwnd: notepad });
+        }
+        if IsWindow(Some(stub)).as_bool() {
+            let _ = DestroyWindow(stub);
+        }
+    }
+
+    // ---------------- Part G: minimized frame + kill + restart ----------------
+    println!("== Part G: minimized frame + taskkill + restart ==");
+    pump(500);
+    let (app, frame) = start_app(&exe);
+    let notepad = launch_notepad();
+    let testw = create_test_window();
+    let mut app = app;
+    if dock_both(frame, notepad, testw) {
+        minimize_frame(frame);
+        let out = Command::new("taskkill").args(["/F", "/PID", &app.id().to_string()]).output().unwrap();
+        println!("  taskkill: {}", String::from_utf8_lossy(&out.stdout).trim());
+        let _ = wait_until(5, || matches!(app.try_wait(), Ok(Some(_))));
+        pump(500);
+        println!(
+            "  after kill: notepad alive={} visible={} | test window alive={} visible={}",
+            unsafe { IsWindow(Some(notepad)).as_bool() },
+            visible(notepad),
+            unsafe { IsWindow(Some(testw)).as_bool() },
+            visible(testw)
+        );
+        check(journal_entries() == 2, "G: journal still holds 2 entries after the kill");
+        let (mut app2, frame2) = start_app(&exe);
+        pump(800);
+        check(owner(notepad).is_invalid() && visible(notepad), &format!("G: notepad ownerless+visible after rescue (owner {}, visible {})", hx(owner(notepad)), visible(notepad)));
+        check(owner(testw).is_invalid() && visible(testw), &format!("G: test window ownerless+visible after rescue (owner {}, visible {})", hx(owner(testw)), visible(testw)));
+        check(journal_entries() == 0, "G: journal empty after the rescue");
+        unsafe {
+            let _ = PostMessageW(Some(frame2), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        check(wait_until(5, || matches!(app2.try_wait(), Ok(Some(_)))), "G: restarted app exits on WM_CLOSE");
+    }
+    if !matches!(app.try_wait(), Ok(Some(_))) {
+        let _ = app.kill();
+    }
+    unsafe {
+        if IsWindow(Some(notepad)).as_bool() {
+            close(&App { name: "Notepad (G)", hwnd: notepad });
+        }
+        if IsWindow(Some(testw)).as_bool() {
+            let _ = DestroyWindow(testw);
+        }
+    }
+
+    // ---------------- Part H: rescue of an owner-hidden window, identity check ----------------
+    println!("== Part H: startup rescue (owner minimized, identity check) ==");
+    pump(500);
+    let notepad = launch_notepad();
+    let fake_frame = create_test_window();
+    let other = create_test_window();
+    unsafe {
+        SetWindowLongPtrW(notepad, GWLP_HWNDPARENT, fake_frame.0 as isize);
+        SetWindowLongPtrW(other, GWLP_HWNDPARENT, fake_frame.0 as isize);
+        let _ = ShowWindow(fake_frame, SW_MINIMIZE);
+    }
+    pump(800);
+    check(!visible(notepad), "H: precondition: notepad hidden by its minimized owner");
+    let np_pid = pid_of(notepad);
+    let entries = serde_json::json!({
+        (notepad.0 as isize).to_string(): {
+            "original_owner": null, "hidden_by_us": false, "tool_window_added": false,
+            "identity": { "pid": np_pid, "class": class_name(notepad), "created": process_created(np_pid) }
+        },
+        (other.0 as isize).to_string(): {
+            "original_owner": null, "hidden_by_us": false, "tool_window_added": false,
+            "identity": { "pid": std::process::id() + 1, "class": "SmokeTestTarget", "created": 0 }
+        }
+    });
+    let jp = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("DockEveryThing").join("state.json");
+    std::fs::create_dir_all(jp.parent().unwrap()).unwrap();
+    std::fs::write(&jp, serde_json::to_string_pretty(&serde_json::json!({ "entries": entries })).unwrap()).unwrap();
+    check(journal_entries() == 2, "H: journal written with 2 entries");
+    let (mut app, frame) = start_app(&exe);
+    pump(800);
+    check(owner(notepad).is_invalid() && visible(notepad), &format!("H: notepad ownerless+visible after rescue (owner {}, visible {})", hx(owner(notepad)), visible(notepad)));
+    check(owner(other) == fake_frame, "H: identity mismatch -> other window untouched (still owned)");
+    check(journal_entries() == 0, "H: journal empty after the rescue");
+    unsafe {
+        let _ = PostMessageW(Some(frame), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    check(wait_until(5, || matches!(app.try_wait(), Ok(Some(_)))), "H: app exits on WM_CLOSE");
+    if !matches!(app.try_wait(), Ok(Some(_))) {
+        let _ = app.kill();
+    }
+    unsafe {
+        if IsWindow(Some(notepad)).as_bool() {
+            SetWindowLongPtrW(notepad, GWLP_HWNDPARENT, 0);
+            close(&App { name: "Notepad (H)", hwnd: notepad });
+        }
+        let _ = DestroyWindow(other);
+        let _ = DestroyWindow(fake_frame);
+    }
+
+    // ---------------- Part C: panic hook rescue (debug build) ----------------
+    let debug_exe = PathBuf::from(r"target\debug\dockeverything.exe");
+    if debug_exe.exists() {
+        println!("== Part C: panic hook (debug build, --panic-test) ==");
+        pump(500);
+        let (app, frame) = start_app_args(&debug_exe, &["--panic-test"]);
+        let notepad = launch_notepad();
+        let testw = create_test_window();
+        let mut app = app;
+        if dock_both(frame, notepad, testw) {
+            unsafe {
+                let _ = PostMessageW(Some(frame), WM_COMMAND, WPARAM(3), LPARAM(0));
+            }
+            let died = wait_until(10, || matches!(app.try_wait(), Ok(Some(_))));
+            check(died, &format!("debug app died on the panic test ({:?})", app.try_wait().ok().flatten()));
+            pump(500);
+            check(owner(notepad).is_invalid() && visible(notepad), "panic hook: notepad ownerless and visible");
+            check(owner(testw).is_invalid() && visible(testw), "panic hook: test window ownerless and visible");
+            check(journal_entries() == 0, "panic hook: journal empty");
+        }
+        if !matches!(app.try_wait(), Ok(Some(_))) {
+            let _ = app.kill();
+        }
+        unsafe {
+            if IsWindow(Some(notepad)).as_bool() {
+                close(&App { name: "Notepad (C)", hwnd: notepad });
+            }
+            if IsWindow(Some(testw)).as_bool() {
+                let _ = DestroyWindow(testw);
+            }
+        }
+    }
+
+    let fails = FAILS.load(Ordering::SeqCst);
+    let skips = SKIPS.load(Ordering::SeqCst);
+    let verdict = match (fails, skips) {
+        (0, 0) => "ALL PASS".to_string(),
+        (0, n) => format!("INCONCLUSIVE ({n} part(s) skipped, no failure)"),
+        (f, _) => format!("{f} FAILURE(S)"),
+    };
+    println!("== {verdict} ==");
+    std::process::exit(if fails > 0 { 1 } else if skips > 0 { 3 } else { 0 });
+}
