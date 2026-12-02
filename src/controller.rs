@@ -13,6 +13,23 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Variation de taille (px) au-dela de laquelle un MOVESIZE est un redimensionnement.
+const RESIZE_TOL: i32 = 4;
+/// Tolerance (px) pour considerer qu'un bord n'a pas bouge.
+const EDGE_TOL: i32 = 2;
+
+/// MOVESIZESTART/END sont aussi emis pour un redimensionnement par les bords.
+/// Un redimensionnement change la taille en gardant au moins un bord vertical ET un
+/// bord horizontal fixes (le bord ou le coin oppose). La restauration d'une fenetre
+/// maximisee tiree par sa barre de titre change la taille mais deplace gauche et droite :
+/// c'est un deplacement.
+pub fn is_resize(start: Rect, now: Rect) -> bool {
+    let fixed = |a: i32, b: i32| (a - b).abs() <= EDGE_TOL;
+    let sized = (now.w - start.w).abs() > RESIZE_TOL || (now.h - start.h).abs() > RESIZE_TOL;
+    let h_fixed = fixed(start.x, now.x) || fixed(start.x + start.w, now.x + now.w);
+    let v_fixed = fixed(start.y, now.y) || fixed(start.y + start.h, now.y + now.h);
+    sized && h_fixed && v_fixed
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Slot {
@@ -41,6 +58,10 @@ pub struct Controller<O: WindowOps> {
     by_hwnd: HashMap<Hwnd, SlotId>,
     next_slot: SlotId,
     drag: DragState,
+    /// Rectangle visible de la fenetre au debut du glisser (detection du redimensionnement).
+    drag_start: Rect,
+    /// Derniere mise a jour du glisser = redimensionnement (overlay masque).
+    resizing: bool,
     overlay: OverlayState,
     journal: Journal,
     journal_path: Option<PathBuf>,
@@ -71,6 +92,8 @@ impl<O: WindowOps> Controller<O> {
             by_hwnd: HashMap::new(),
             next_slot: 1,
             drag: DragState::Idle,
+            drag_start: Rect::default(),
+            resizing: false,
             overlay: OverlayState::default(),
             journal,
             journal_path,
@@ -101,7 +124,17 @@ impl<O: WindowOps> Controller<O> {
 
     fn reset_drag(&mut self) {
         self.drag = DragState::Idle;
+        self.resizing = false;
         self.overlay = OverlayState::default();
+    }
+
+    /// Abandonne le glisser en cours sans dock ni undock ; une fenetre dockee est recalee.
+    fn cancel_drag(&mut self) {
+        let docked = matches!(self.drag, DragState::Docked { .. });
+        self.reset_drag();
+        if docked {
+            self.relayout();
+        }
     }
 
     /// Rectangle ecran de l'emplacement d'un slot (contenu de son groupe).
@@ -182,6 +215,10 @@ impl<O: WindowOps> Controller<O> {
             }
         }
         self.hide_journaled(&hide);
+        // Minimisee/maximisee via sa propre barre de titre : restauree avant placement.
+        for &(h, _) in &batch {
+            self.ops.restore_if_minmax(h);
+        }
         if !batch.is_empty() {
             self.ops.place(&batch);
         }
@@ -201,8 +238,10 @@ impl<O: WindowOps> Controller<O> {
         if !self.ops.is_alive(h) || self.by_hwnd.contains_key(&h) {
             return false;
         }
+        // Identite (pid, classe, creation du processus) : verifiee avant toute restauration.
+        let Some(identity) = self.ops.identity(h) else { return false };
         let original = self.ops.owner(h);
-        self.journal.record(h, original);
+        self.journal.record(h, original, Some(identity));
         match OWNER_MODE {
             OwnerMode::Native => {
                 self.save_journal();
@@ -240,10 +279,18 @@ impl<O: WindowOps> Controller<O> {
 
     // ---- events --------------------------------------------------------
 
+    /// `window_rect` : rectangle VISIBLE de la fenetre (reference du redimensionnement).
+    /// Un glisser en cours d'une AUTRE fenetre est perime (MOVESIZEEND perdu) : il est
+    /// annule (ni dock ni undock, recalage) et remplace.
     pub fn on_drag_start(&mut self, h: Hwnd, candidate: bool, window_rect: Rect) {
         if self.closing.is_some() {
             return;
         }
+        if self.dragged().is_some_and(|d| d != h) {
+            self.cancel_drag();
+        }
+        self.drag_start = window_rect;
+        self.resizing = false;
         if let Some(&slot) = self.by_hwnd.get(&h) {
             let origin = self.slot_rect(slot).unwrap_or(window_rect);
             self.drag = DragState::Docked { hwnd: h, slot, origin };
@@ -255,8 +302,19 @@ impl<O: WindowOps> Controller<O> {
         self.update_overlay(window_rect.center());
     }
 
-    pub fn on_drag_move(&mut self, cursor: Point) {
-        if self.drag != DragState::Idle {
+    /// `window_rect` : rectangle VISIBLE courant si connu (None : inchange, ex. glisser
+    /// d'onglet ou nous deplacons la fenetre nous-memes). Pendant un redimensionnement
+    /// l'overlay reste masque.
+    pub fn on_drag_move(&mut self, cursor: Point, window_rect: Option<Rect>) {
+        if self.drag == DragState::Idle {
+            return;
+        }
+        if let Some(r) = window_rect {
+            self.resizing = is_resize(self.drag_start, r);
+        }
+        if self.resizing {
+            self.overlay = OverlayState::default();
+        } else {
             self.update_overlay(cursor);
         }
     }
@@ -270,7 +328,17 @@ impl<O: WindowOps> Controller<O> {
             DragState::Foreign { hwnd } | DragState::Docked { hwnd, .. } if hwnd != h => return,
             _ => {}
         }
+        let resize = drag != DragState::Idle && is_resize(self.drag_start, window_rect);
         self.reset_drag();
+        if resize {
+            // Redimensionnement : jamais de dock/undock ; une fenetre dockee est recalee.
+            if let DragState::Docked { slot, .. } = drag
+                && self.slots.contains_key(&slot)
+            {
+                self.relayout();
+            }
+            return;
+        }
         match drag {
             DragState::Idle => {}
             DragState::Foreign { .. } => {
@@ -337,6 +405,14 @@ impl<O: WindowOps> Controller<O> {
         self.relayout();
     }
 
+    /// Fenetre dockee minimisee/maximisee par sa propre barre de titre : restauree et
+    /// replacee. Ignore les fenetres non dockees et celle en cours de glisser.
+    pub fn on_minmax(&mut self, h: Hwnd) {
+        if self.by_hwnd.contains_key(&h) && self.dragged() != Some(h) {
+            self.relayout();
+        }
+    }
+
     pub fn on_tab_clicked(&mut self, slot: SlotId) {
         self.layout.activate(slot);
         self.relayout();
@@ -398,6 +474,10 @@ impl<O: WindowOps> Controller<O> {
     pub fn shutdown_tick(&mut self, now: Instant) -> bool {
         let Some(start) = self.closing else { return false };
         if self.live_docked().is_empty() {
+            // Tout est ferme : on libere encore les entrees restantes (mortes ignorees,
+            // orphelines vivantes restaurees) et on vide le journal sur disque.
+            self.journal.release_all(&mut self.ops);
+            self.save_journal();
             return true;
         }
         if now.saturating_duration_since(start) >= SHUTDOWN_TIMEOUT {
@@ -488,7 +568,7 @@ mod tests {
             _ => c.client_screen.center(),
         };
         c.on_drag_start(h, true, wr);
-        c.on_drag_move(start);
+        c.on_drag_move(start, None);
         let p = c
             .overlay()
             .guides
@@ -497,7 +577,7 @@ mod tests {
             .expect("guide for target")
             .rect
             .center();
-        c.on_drag_move(p);
+        c.on_drag_move(p, None);
         c.on_drag_end(h, p, wr);
     }
 
@@ -523,7 +603,7 @@ mod tests {
         let mut c = ctl();
         c.on_drag_start(10, false, WR);
         assert!(c.overlay().guides.is_empty());
-        c.on_drag_move(CLIENT.center());
+        c.on_drag_move(CLIENT.center(), None);
         assert!(c.overlay().guides.is_empty());
         assert_eq!(c.drag, DragState::Idle);
     }
@@ -703,6 +783,33 @@ mod tests {
     }
 
     #[test]
+    fn release_all_while_frame_minimized_shows_windows() {
+        let mut c = ctl();
+        drop_on(&mut c, 10, DropTarget::Root);
+        let g10 = group_of_hwnd(&c, 10);
+        drop_on(&mut c, 11, DropTarget::Group { group: g10, side: None });
+        c.on_frame_changed(CLIENT, 1.0, true);
+        c.ops.minimize_owner(FRAME);
+        assert!(!c.ops.visible(10) && !c.ops.visible(11));
+        c.release_all();
+        assert_eq!((c.ops.owner(10), c.ops.owner(11)), (None, None));
+        assert!(c.ops.visible(10) && c.ops.visible(11));
+    }
+
+    #[test]
+    fn shutdown_while_frame_minimized_releases_visible() {
+        let mut c = ctl();
+        drop_on(&mut c, 10, DropTarget::Root);
+        c.on_frame_changed(CLIENT, 1.0, true);
+        c.ops.minimize_owner(FRAME);
+        let t0 = Instant::now();
+        c.begin_shutdown(t0);
+        assert!(c.shutdown_tick(t0 + Duration::from_secs(10)));
+        assert_eq!(c.ops.owner(10), None);
+        assert!(c.ops.visible(10));
+    }
+
+    #[test]
     fn shutdown_closes_then_releases_after_10s() {
         let mut c = ctl();
         drop_on(&mut c, 10, DropTarget::Root);
@@ -809,6 +916,134 @@ mod tests {
         assert!(c.layout.is_empty());
         c.on_drag_end(10, CLIENT.center(), WR);
         assert_eq!(c.ops.owner(10), Some(FRAME));
+    }
+
+    #[test]
+    fn shutdown_all_closed_cleans_journal() {
+        let path = tmp_journal("allclosed");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let mut ops = FakeOps::new();
+        ops.add_window(10);
+        ops.add_window(12);
+        let mut c = Controller::new(ops, FRAME, Some(path.clone()));
+        c.on_frame_changed(CLIENT, 1.0, false);
+        drop_on(&mut c, 10, DropTarget::Root);
+        // Entree orpheline : fenetre vivante modifiee mais hors de tout slot.
+        c.journal.record(12, None, c.ops.identity(12));
+        c.save_journal();
+        c.ops.set_owner(12, Some(FRAME)).unwrap();
+        let t0 = Instant::now();
+        c.begin_shutdown(t0);
+        c.ops.kill(10);
+        c.on_destroyed(10);
+        assert!(c.shutdown_tick(t0 + Duration::from_secs(1)));
+        assert!(c.journal.entries.is_empty());
+        assert!(Journal::load(&path).entries.is_empty());
+        assert_eq!(c.ops.owner(12), None);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn tab_click_restores_minmaxed_windows() {
+        let mut c = ctl();
+        drop_on(&mut c, 10, DropTarget::Root);
+        let g10 = group_of_hwnd(&c, 10);
+        drop_on(&mut c, 11, DropTarget::Group { group: g10, side: None });
+        // Minimise/maximise via sa propre barre de titre.
+        c.ops.set_minmax(11, true);
+        c.ops.set_minmax(10, true);
+        c.ops.log.clear();
+        let s11 = c.by_hwnd[&11];
+        c.on_tab_clicked(s11);
+        assert!(!c.ops.minmax(11), "onglet actif restaure");
+        let restore = c.ops.log.iter().position(|l| l == "restore_if_minmax:11").unwrap();
+        let place = c.ops.log.iter().position(|l| l.starts_with("place:")).unwrap();
+        assert!(restore < place);
+        let s10 = c.by_hwnd[&10];
+        c.on_tab_clicked(s10);
+        assert!(!c.ops.minmax(10));
+    }
+
+    #[test]
+    fn new_drag_start_replaces_stale_drag() {
+        let mut c = ctl();
+        drop_on(&mut c, 10, DropTarget::Root);
+        let origin = c.ops.rect(10).unwrap();
+        c.on_drag_start(10, true, origin);
+        // MOVESIZEEND perdu ; la fenetre est restee deplacee.
+        c.ops.wins.get_mut(&10).unwrap().rect = Some(Rect::new(origin.x + 200, origin.y + 100, origin.w, origin.h));
+        c.on_drag_start(11, true, WR);
+        assert_eq!(c.dragged(), Some(11));
+        assert!(c.slot_of(10).is_some(), "l'ancien drag est annule, pas un undock");
+        assert_eq!(c.ops.owner(10), Some(FRAME));
+        assert_eq!(c.ops.rect(10), Some(origin), "recale dans son emplacement");
+        c.on_drag_end(11, CLIENT.center(), WR);
+        assert_eq!(c.ops.owner(11), Some(FRAME));
+    }
+
+    #[test]
+    fn docked_left_edge_resize_stays_docked() {
+        let mut c = ctl();
+        drop_on(&mut c, 10, DropTarget::Root);
+        let origin = c.ops.rect(10).unwrap();
+        c.on_drag_start(10, true, origin);
+        // Bord gauche tire de 50 px vers la gauche : droite, haut et bas fixes.
+        let resized = Rect::new(origin.x - 50, origin.y, origin.w + 50, origin.h);
+        let cursor = Point { x: resized.x, y: resized.center().y };
+        c.on_drag_move(cursor, Some(resized));
+        assert_eq!(*c.overlay(), OverlayState::default(), "pas de guides pendant un redimensionnement");
+        c.ops.log.clear();
+        c.on_drag_end(10, cursor, resized);
+        assert!(c.slot_of(10).is_some(), "un redimensionnement n'undocke pas");
+        assert_eq!(c.ops.owner(10), Some(FRAME));
+        assert_eq!(place_entries(&c), vec!["place:[10]".to_string()]);
+        assert_eq!(c.ops.rect(10), Some(origin));
+        assert_eq!(c.dragged(), None);
+    }
+
+    #[test]
+    fn foreign_resize_ending_over_guide_does_not_dock() {
+        let mut c = ctl();
+        c.on_drag_start(10, true, WR);
+        let p = CLIENT.center(); // guide Root
+        // Coin bas-droit tire : gauche et haut fixes.
+        let resized = Rect::new(WR.x, WR.y, WR.w + 60, WR.h + 40);
+        c.on_drag_move(p, Some(resized));
+        assert!(c.overlay().guides.is_empty());
+        c.on_drag_end(10, p, resized);
+        assert!(c.layout.is_empty());
+        assert!(!c.ops.log.iter().any(|l| l.starts_with("set_owner")));
+        assert!(c.journal.entries.is_empty());
+    }
+
+    #[test]
+    fn restore_from_maximized_during_drag_is_a_move() {
+        let mut c = ctl();
+        // Fenetre maximisee tiree par sa barre de titre : restauree sous le curseur,
+        // seul le haut reste a peu pres en place -> deplacement, pas redimensionnement.
+        let maxed = Rect::new(-50, 0, 1100, 900);
+        c.on_drag_start(10, true, maxed);
+        let p = CLIENT.center();
+        c.on_drag_move(p, Some(Rect::new(p.x - 200, 0, 400, 300)));
+        assert!(!c.overlay().guides.is_empty());
+        c.on_drag_end(10, p, Rect::new(p.x - 200, p.y - 10, 400, 300));
+        assert_eq!(c.ops.owner(10), Some(FRAME));
+    }
+
+    #[test]
+    fn on_minmax_restores_and_relayouts_docked_window() {
+        let mut c = ctl();
+        drop_on(&mut c, 10, DropTarget::Root);
+        let origin = c.ops.rect(10).unwrap();
+        c.ops.set_minmax(10, true);
+        c.ops.wins.get_mut(&10).unwrap().rect = Some(Rect::new(0, 0, 1920, 1040));
+        c.on_minmax(10);
+        assert!(!c.ops.minmax(10));
+        assert_eq!(c.ops.rect(10), Some(origin));
+        // Fenetre non dockee : ignoree.
+        c.ops.set_minmax(11, true);
+        c.on_minmax(11);
+        assert!(c.ops.minmax(11));
     }
 
     #[test]

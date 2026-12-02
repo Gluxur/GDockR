@@ -21,6 +21,8 @@ pub enum TrackEvent {
     Moved(Hwnd),
     Destroyed(Hwnd),
     TitleChanged(Hwnd),
+    /// `EVENT_SYSTEM_MINIMIZESTART` (the window minimized itself, e.g. its own caption button).
+    Minimized(Hwnd),
 }
 
 pub const WM_TRACK: u32 = WM_APP + 1;
@@ -63,11 +65,12 @@ impl Tracker {
     }
 }
 
-const RANGES: [(u32, u32); 4] = [
+const RANGES: [(u32, u32); 5] = [
     (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
     (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
     (EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY),
     (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
+    (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART),
 ];
 
 /// Installs the hooks on the calling thread (which must pump messages).
@@ -113,6 +116,7 @@ pub(crate) fn classify(event: u32, h: Hwnd, id_object: i32, id_child: i32) -> Op
         EVENT_OBJECT_LOCATIONCHANGE => Some(TrackEvent::Moved(h)),
         EVENT_OBJECT_DESTROY => Some(TrackEvent::Destroyed(h)),
         EVENT_OBJECT_NAMECHANGE => Some(TrackEvent::TitleChanged(h)),
+        EVENT_SYSTEM_MINIMIZESTART => Some(TrackEvent::Minimized(h)),
         _ => None,
     }
 }
@@ -175,6 +179,7 @@ mod tests {
         assert_eq!(classify(EVENT_OBJECT_LOCATIONCHANGE, H, w, s), Some(TrackEvent::Moved(H)));
         assert_eq!(classify(EVENT_OBJECT_DESTROY, H, w, s), Some(TrackEvent::Destroyed(H)));
         assert_eq!(classify(EVENT_OBJECT_NAMECHANGE, H, w, s), Some(TrackEvent::TitleChanged(H)));
+        assert_eq!(classify(EVENT_SYSTEM_MINIMIZESTART, H, w, s), Some(TrackEvent::Minimized(H)));
         assert_eq!(classify(EVENT_OBJECT_SHOW, H, w, s), None);
     }
 

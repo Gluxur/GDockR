@@ -6,12 +6,13 @@ use std::collections::HashMap;
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::hwnd;
 use crate::config::{HideMode, OWNER_MODE, OwnerMode};
 use crate::geom::Rect;
-use crate::ops::{Hwnd, OpError, WindowOps, compensate};
+use crate::ops::{Hwnd, OpError, WinIdentity, WindowOps, compensate};
 
 /// Where `HideMode::OffScreen` parks hidden windows.
 pub const OFFSCREEN: i32 = -32000;
@@ -58,18 +59,45 @@ fn is_visible(h: Hwnd) -> bool {
     unsafe { IsWindowVisible(hwnd(h)).as_bool() }
 }
 
-/// SW_HIDE then SW_SHOWNA: makes the shell re-evaluate the taskbar button
-/// (spike findings (f)/(g): restoring the owner alone does not bring it back).
-fn hide_show_cycle(h: Hwnd) {
+/// "Not responding" (no message pumped for ~5 s): such a window is left out of every
+/// synchronous call (a cross-thread `SetWindowPos`/`DeferWindowPos` would block us).
+fn is_hung(h: Hwnd) -> bool {
+    unsafe { IsHungAppWindow(hwnd(h)).as_bool() }
+}
+
+/// Every show/hide of a third-party window is ASYNC (`ShowWindowAsync` posts to the
+/// window's own thread, in order): a hung application can never freeze the frame,
+/// the 10 s exit or a rescue.
+fn show_async(h: Hwnd, cmd: SHOW_WINDOW_CMD) {
     unsafe {
-        let _ = ShowWindow(hwnd(h), SW_HIDE);
-        let _ = ShowWindow(hwnd(h), SW_SHOWNA);
+        let _ = ShowWindowAsync(hwnd(h), cmd);
     }
 }
 
+/// SW_HIDE then SW_SHOWNA: makes the shell re-evaluate the taskbar button
+/// (spike findings (f)/(g): restoring the owner alone does not bring it back).
+/// Both are posted in order to the window's thread.
+fn hide_show_cycle(h: Hwnd) {
+    show_async(h, SW_HIDE);
+    show_async(h, SW_SHOWNA);
+}
+
+/// Single-window move: always `SWP_ASYNCWINDOWPOS` (never blocks on a hung window).
 fn set_pos(h: Hwnd, after: Option<HWND>, r: Rect, flags: SET_WINDOW_POS_FLAGS) {
     unsafe {
-        let _ = SetWindowPos(hwnd(h), after, r.x, r.y, r.w, r.h, flags);
+        let _ = SetWindowPos(hwnd(h), after, r.x, r.y, r.w, r.h, flags | SWP_ASYNCWINDOWPOS);
+    }
+}
+
+/// Process creation time (FILETIME as u64), 0 if unreadable.
+fn process_created(pid: u32) -> u64 {
+    unsafe {
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return 0 };
+        let (mut c, mut e, mut k, mut u) = Default::default();
+        let ok = GetProcessTimes(p, &mut c, &mut e, &mut k, &mut u).is_ok();
+        let _ = CloseHandle(p);
+        let c: FILETIME = c;
+        if ok { ((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64 } else { 0 }
     }
 }
 
@@ -85,6 +113,25 @@ impl WindowOps for Win32Ops {
         }
     }
 
+    fn identity(&self, h: Hwnd) -> Option<WinIdentity> {
+        unsafe {
+            if !IsWindow(Some(hwnd(h))).as_bool() {
+                return None;
+            }
+            let mut pid = 0u32;
+            if GetWindowThreadProcessId(hwnd(h), Some(&mut pid)) == 0 {
+                return None;
+            }
+            let mut buf = [0u16; 256];
+            let n = GetClassNameW(hwnd(h), &mut buf);
+            let class = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+            Some(WinIdentity { pid, class, created: process_created(pid) })
+        }
+    }
+
+    /// `SetWindowLongPtrW(GWLP_HWNDPARENT)` does not wait on a hung window (measured by
+    /// `examples/spike_hung.rs`: ~1 ms on a hung window of another process, where a
+    /// synchronous `SetWindowPos` blocked 15 s); the hide/show cycle that follows is posted.
     fn set_owner(&mut self, h: Hwnd, owner: Option<Hwnd>) -> Result<(), OpError> {
         unsafe {
             SetLastError(WIN32_ERROR(0));
@@ -101,9 +148,7 @@ impl WindowOps for Win32Ops {
 
     fn set_visible(&mut self, h: Hwnd, visible: bool) {
         match self.hide_mode {
-            HideMode::ShowHide => unsafe {
-                let _ = ShowWindow(hwnd(h), if visible { SW_SHOWNA } else { SW_HIDE });
-            },
+            HideMode::ShowHide => show_async(h, if visible { SW_SHOWNA } else { SW_HIDE }),
             HideMode::OffScreen => {
                 let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
                 if visible {
@@ -120,11 +165,21 @@ impl WindowOps for Win32Ops {
         }
     }
 
+    fn ensure_visible(&mut self, h: Hwnd) {
+        if self.is_alive(h) && !is_visible(h) {
+            show_async(h, SW_SHOWNA);
+        }
+    }
+
     fn restore_if_minmax(&mut self, h: Hwnd) {
         let w = hwnd(h);
         unsafe {
+            // IsIconic/IsZoomed only read the style: cheap, no message (called on every relayout).
             if !IsIconic(w).as_bool() && !IsZoomed(w).as_bool() {
                 return;
+            }
+            if is_hung(h) {
+                return; // SetWindowPlacement would block: retried on a later relayout.
             }
             // Restore to the normal rect without activating the window.
             let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
@@ -134,7 +189,7 @@ impl WindowOps for Win32Ops {
                 let _ = SetWindowPlacement(w, &wp);
             }
             if IsIconic(w).as_bool() || IsZoomed(w).as_bool() {
-                let _ = ShowWindow(w, SW_RESTORE);
+                show_async(h, SW_RESTORE);
             }
         }
     }
@@ -154,6 +209,9 @@ impl WindowOps for Win32Ops {
         // Compute every target first (compensated by the invisible borders).
         let mut moves: Vec<(Hwnd, Rect)> = Vec::with_capacity(batch.len());
         for &(h, visual) in batch {
+            if is_hung(h) {
+                continue; // a hung window in the batch would block EndDeferWindowPos
+            }
             let (Some(wr), Some(fb)) = (window_rect(h), frame_bounds(h)) else {
                 continue; // dead window
             };
@@ -197,6 +255,8 @@ impl WindowOps for Win32Ops {
         }
     }
 
+    /// OwnerMode::Manual only. Caveat: `SetWindowLongPtrW(GWL_EXSTYLE)` sends
+    /// WM_STYLECHANGING/ED synchronously and can block on a hung window.
     fn set_tool_window(&mut self, h: Hwnd, on: bool) {
         let w = hwnd(h);
         unsafe {
@@ -217,7 +277,7 @@ impl WindowOps for Win32Ops {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS,
             );
         }
         if is_visible(h) {

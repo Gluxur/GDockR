@@ -2,8 +2,19 @@
 //! Abstraction over Win32 window manipulation (testable controller).
 
 use crate::geom::Rect;
+use serde::{Deserialize, Serialize};
 
 pub type Hwnd = isize;
+
+/// Identite d'une fenetre au moment ou on l'a prise : permet de detecter la
+/// reutilisation d'un HWND (fenetre detruite puis numero recycle) avant de la restaurer.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct WinIdentity {
+    pub pid: u32,
+    pub class: String,
+    /// Date de creation du processus (FILETIME) ; 0 si illisible.
+    pub created: u64,
+}
 
 #[derive(Debug)]
 pub struct OpError;
@@ -11,8 +22,13 @@ pub struct OpError;
 pub trait WindowOps {
     fn is_alive(&self, h: Hwnd) -> bool;
     fn owner(&self, h: Hwnd) -> Option<Hwnd>;
+    /// None si la fenetre est morte.
+    fn identity(&self, h: Hwnd) -> Option<WinIdentity>;
     fn set_owner(&mut self, h: Hwnd, owner: Option<Hwnd>) -> Result<(), OpError>;
     fn set_visible(&mut self, h: Hwnd, visible: bool);
+    /// Si la fenetre n'est pas visible (cachee par nous OU par le systeme parce que son
+    /// proprietaire etait minimise) : l'afficher sans l'activer. Fin de toute liberation.
+    fn ensure_visible(&mut self, h: Hwnd);
     fn restore_if_minmax(&mut self, h: Hwnd);
     /// Rectangles VISIBLES, écran ; l'impl compense.
     fn place(&mut self, batch: &[(Hwnd, Rect)]);
@@ -48,11 +64,24 @@ mod fake {
         pub minmax: bool,
         pub rect: Option<Rect>,
         pub closed: bool,
+        pub identity: WinIdentity,
+        /// Cachee par le systeme parce que son proprietaire est minimise (WS_VISIBLE retire).
+        pub hidden_by_owner: bool,
     }
 
     impl Default for FakeWin {
         fn default() -> Self {
-            FakeWin { alive: true, owner: None, visible: true, tool: false, minmax: false, rect: None, closed: false }
+            FakeWin {
+                alive: true,
+                owner: None,
+                visible: true,
+                tool: false,
+                minmax: false,
+                rect: None,
+                closed: false,
+                identity: WinIdentity { pid: 100, class: "Fake".into(), created: 1 },
+                hidden_by_owner: false,
+            }
         }
     }
 
@@ -88,12 +117,33 @@ mod fake {
                 e.is_some_and(|e| e.tool_window_added)
             ));
         }
+        /// Minimisation du proprietaire `o` (mode Native) : le systeme cache ses fenetres
+        /// possedees visibles, qui ne sont reaffichees qu'a la restauration de `o`.
+        pub fn minimize_owner(&mut self, o: Hwnd) {
+            for w in self.wins.values_mut() {
+                if w.owner == Some(o) && w.visible {
+                    w.visible = false;
+                    w.hidden_by_owner = true;
+                }
+            }
+        }
+        pub fn restore_owner(&mut self, o: Hwnd) {
+            for w in self.wins.values_mut() {
+                if w.owner == Some(o) && w.hidden_by_owner {
+                    w.visible = true;
+                    w.hidden_by_owner = false;
+                }
+            }
+        }
         pub fn kill(&mut self, h: Hwnd) { if let Some(w) = self.wins.get_mut(&h) { w.alive = false; } }
     }
 
     impl WindowOps for FakeOps {
         fn is_alive(&self, h: Hwnd) -> bool { self.wins.get(&h).is_some_and(|w| w.alive) }
         fn owner(&self, h: Hwnd) -> Option<Hwnd> { self.wins.get(&h).and_then(|w| w.owner) }
+        fn identity(&self, h: Hwnd) -> Option<WinIdentity> {
+            self.wins.get(&h).filter(|w| w.alive).map(|w| w.identity.clone())
+        }
         fn set_owner(&mut self, h: Hwnd, owner: Option<Hwnd>) -> Result<(), OpError> {
             self.probe(h);
             self.log.push(format!("set_owner:{h}"));
@@ -106,11 +156,28 @@ mod fake {
         fn set_visible(&mut self, h: Hwnd, visible: bool) {
             self.probe(h);
             self.log.push(format!("set_visible:{h}:{visible}"));
-            if let Some(w) = self.wins.get_mut(&h) { w.visible = visible; }
+            if let Some(w) = self.wins.get_mut(&h) {
+                w.visible = visible;
+                w.hidden_by_owner = false;
+            }
         }
+        fn ensure_visible(&mut self, h: Hwnd) {
+            if !self.wins.get(&h).is_some_and(|w| w.alive && !w.visible) {
+                return;
+            }
+            self.probe(h);
+            self.log.push(format!("ensure_visible:{h}"));
+            if let Some(w) = self.wins.get_mut(&h) {
+                w.visible = true;
+                w.hidden_by_owner = false;
+            }
+        }
+        /// Ne logue que si la fenetre etait reellement minimisee/maximisee.
         fn restore_if_minmax(&mut self, h: Hwnd) {
-            self.log.push(format!("restore_if_minmax:{h}"));
-            if let Some(w) = self.wins.get_mut(&h) { w.minmax = false; }
+            if let Some(w) = self.wins.get_mut(&h).filter(|w| w.minmax) {
+                w.minmax = false;
+                self.log.push(format!("restore_if_minmax:{h}"));
+            }
         }
         fn place(&mut self, batch: &[(Hwnd, Rect)]) {
             let ids: Vec<String> = batch.iter().map(|(h, _)| h.to_string()).collect();

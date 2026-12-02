@@ -29,7 +29,8 @@ fn rescue(path: &Path) {
         return;
     }
     // Frame 0: no owner of ours exists any more, every release does the hide/show cycle.
-    j.release_all(&mut Win32Ops::new(0, HIDE_MODE));
+    // Identity-checked: an entry whose HWND now belongs to another window is dropped.
+    j.rescue_all(&mut Win32Ops::new(0, HIDE_MODE));
     let _ = j.save(path);
 }
 

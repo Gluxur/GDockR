@@ -215,7 +215,12 @@ impl AppState {
     fn on_track(&mut self, ev: TrackEvent) {
         match ev {
             TrackEvent::DragStart(h) => {
-                if self.ctl.is_closing() || self.ctl.dragged().is_some() {
+                // A drag of ANOTHER window still in progress is stale (its MOVESIZEEND was
+                // lost: only one move-size loop runs at a time): the controller cancels it.
+                if self.ctl.is_closing()
+                    || self.ctl.dragged() == Some(h)
+                    || matches!(self.mouse, Mouse::TabDrag { .. })
+                {
                     return;
                 }
                 let attrs = read_attrs(h, self.our_pid);
@@ -226,15 +231,24 @@ impl AppState {
                 let rect = frame_bounds(h).unwrap_or_default();
                 self.ctl.on_drag_start(h, candidate, rect);
                 if self.ctl.dragged() == Some(h) {
-                    self.ctl.on_drag_move(cursor_pos());
-                    self.after_drag_change();
+                    self.ctl.on_drag_move(cursor_pos(), Some(rect));
                 }
+                self.after_drag_change();
             }
             TrackEvent::Moved(h) => {
-                // Our own place/set_visible also produce Moved: only drags matter.
                 if self.ctl.dragged() == Some(h) {
-                    self.ctl.on_drag_move(cursor_pos());
+                    // Current visible rect: lets the controller tell a resize from a move.
+                    self.ctl.on_drag_move(cursor_pos(), frame_bounds(h));
                     self.refresh_overlay();
+                } else if self.ctl.slot_of(h).is_some() && unsafe { IsZoomed(to_hwnd(h)).as_bool() } {
+                    // Docked window maximized by its own caption (no WinEvent for that).
+                    self.ctl.on_minmax(h);
+                }
+            }
+            TrackEvent::Minimized(h) => {
+                if self.ctl.slot_of(h).is_some() {
+                    self.ctl.on_minmax(h);
+                    invalidate(self.hwnd);
                 }
             }
             TrackEvent::DragEnd(h) => {
@@ -276,7 +290,7 @@ impl AppState {
             self.finish_drag(h);
             return;
         }
-        self.ctl.on_drag_move(cursor_pos());
+        self.ctl.on_drag_move(cursor_pos(), frame_bounds(h));
         self.refresh_overlay();
     }
 
@@ -326,7 +340,7 @@ impl AppState {
                 let (h, grab) = (*hwnd, *grab);
                 let cursor = cursor_pos();
                 move_visible_to(h, Point { x: cursor.x - grab.x, y: cursor.y - grab.y });
-                self.ctl.on_drag_move(cursor);
+                self.ctl.on_drag_move(cursor, None);
                 self.refresh_overlay();
             }
             Mouse::Splitter { id, horizontal, grab } => {
@@ -350,7 +364,7 @@ impl AppState {
         self.mouse = Mouse::TabDrag { hwnd: h, grab };
         let cursor = cursor_pos();
         move_visible_to(h, Point { x: cursor.x - grab.x, y: cursor.y - grab.y });
-        self.ctl.on_drag_move(cursor);
+        self.ctl.on_drag_move(cursor, None);
         self.after_drag_change();
     }
 
@@ -439,6 +453,17 @@ impl AppState {
 
     // ---- lifecycle ----------------------------------------------------------
 
+    /// A minimized frame hides its owned windows (Native mode): restore it first so a
+    /// closing app's "save?" dialog, and every released window, can be seen.
+    fn restore_if_iconic(&mut self) {
+        unsafe {
+            if IsIconic(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            }
+        }
+        self.sync_frame(true);
+    }
+
     fn close(&mut self) -> After {
         if self.ctl.is_closing() {
             return After::None;
@@ -446,6 +471,7 @@ impl AppState {
         if let Mouse::TabDrag { hwnd, .. } = std::mem::replace(&mut self.mouse, Mouse::Idle) {
             self.finish_drag(hwnd);
         }
+        self.restore_if_iconic();
         self.ctl.begin_shutdown(Instant::now());
         self.set_drag_timer(false);
         if let Some(o) = &mut self.overlay {
@@ -465,6 +491,7 @@ impl AppState {
         match id {
             tray::ID_RELEASE_ALL => {
                 self.mouse = Mouse::Idle;
+                self.restore_if_iconic();
                 self.ctl.release_all();
                 self.after_drag_change();
             }
@@ -568,7 +595,8 @@ fn move_visible_to(h: Hwnd, tl: Point) {
     let (Some(wr), Some(fb)) = (window_rect(h), frame_bounds(h)) else { return };
     let (x, y) = (wr.x + tl.x - fb.x, wr.y + tl.y - fb.y);
     unsafe {
-        let _ = SetWindowPos(to_hwnd(h), None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        let _ = SetWindowPos(to_hwnd(h), None, x, y, 0, 0, flags);
     }
 }
 

@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 //! Rescue journal: guarantees no third-party window is ever lost.
 
-use crate::ops::{Hwnd, WindowOps};
+use crate::ops::{Hwnd, WinIdentity, WindowOps};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
@@ -12,6 +12,9 @@ pub struct Entry {
     pub original_owner: Option<i64>,
     pub hidden_by_us: bool,
     pub tool_window_added: bool,
+    /// Identite au moment de la prise (absent dans un state.json d'avant ce champ).
+    #[serde(default)]
+    pub identity: Option<WinIdentity>,
 }
 
 #[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
@@ -42,11 +45,12 @@ impl Journal {
     }
 
     /// Ne reecrase pas une entree existante.
-    pub fn record(&mut self, h: Hwnd, original_owner: Option<Hwnd>) {
+    pub fn record(&mut self, h: Hwnd, original_owner: Option<Hwnd>, identity: Option<WinIdentity>) {
         self.entries.entry(h as i64).or_insert(Entry {
             original_owner: original_owner.map(|o| o as i64),
             hidden_by_us: false,
             tool_window_added: false,
+            identity,
         });
     }
 
@@ -67,25 +71,52 @@ impl Journal {
         self.entries.remove(&(h as i64));
     }
 
-    /// Restaure puis oublie (l'entree est retiree meme si la fenetre est morte).
+    /// En session : restaure puis oublie (l'entree est retiree meme si la fenetre est
+    /// morte ou si son HWND a ete reutilise par une autre fenetre).
+    /// Contrat : une fenetre restauree finit TOUJOURS visible (cf. `ensure_visible`).
     pub fn release(&mut self, h: Hwnd, ops: &mut dyn WindowOps) {
-        let Some(e) = self.entries.remove(&(h as i64)) else { return };
-        if ops.is_alive(h) {
-            if e.hidden_by_us {
-                ops.set_visible(h, true);
-            }
-            let _ = ops.set_owner(h, e.original_owner.map(|o| o as Hwnd));
-            if e.tool_window_added {
-                ops.set_tool_window(h, false);
-            }
-        }
+        self.release_with(h, ops, false);
     }
 
     pub fn release_all(&mut self, ops: &mut dyn WindowOps) {
         let keys: Vec<i64> = self.entries.keys().copied().collect();
         for k in keys {
-            self.release(k as Hwnd, ops);
+            self.release_with(k as Hwnd, ops, false);
         }
+    }
+
+    /// Sauvetage depuis le disque (demarrage apres crash, panic) : une entree dont
+    /// l'identite n'est pas verifiable (journal d'une version anterieure) est oubliee
+    /// sans toucher a la fenetre : son HWND peut designer une toute autre fenetre.
+    pub fn rescue_all(&mut self, ops: &mut dyn WindowOps) {
+        let keys: Vec<i64> = self.entries.keys().copied().collect();
+        for k in keys {
+            self.release_with(k as Hwnd, ops, true);
+        }
+    }
+
+    fn release_with(&mut self, h: Hwnd, ops: &mut dyn WindowOps, strict: bool) {
+        let Some(e) = self.entries.remove(&(h as i64)) else { return };
+        if !ops.is_alive(h) {
+            return;
+        }
+        let same = match &e.identity {
+            Some(id) => ops.identity(h).as_ref() == Some(id),
+            None => !strict,
+        };
+        if !same {
+            return; // HWND reutilise (ou inverifiable au sauvetage) : on n'y touche pas.
+        }
+        if e.hidden_by_us {
+            ops.set_visible(h, true);
+        }
+        let _ = ops.set_owner(h, e.original_owner.map(|o| o as Hwnd));
+        if e.tool_window_added {
+            ops.set_tool_window(h, false);
+        }
+        // Proprietaire (cadre) minimise : le systeme a retire WS_VISIBLE ; sans
+        // proprietaire, plus rien ne la reafficherait.
+        ops.ensure_visible(h);
     }
 }
 
@@ -100,14 +131,19 @@ pub fn journal_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::FakeOps;
+    use crate::ops::{FakeOps, FakeWin};
+
+    /// Identite par defaut des fenetres de FakeOps.
+    fn fid() -> Option<WinIdentity> {
+        Some(FakeWin::default().identity)
+    }
 
     #[test]
     fn release_restores_owner_visibility_and_style() {
         let mut ops = FakeOps::new();
         ops.add_window(10);
         let mut j = Journal::default();
-        j.record(10, None);
+        j.record(10, None, fid());
         ops.set_owner(10, Some(99)).unwrap();
         j.set_hidden(10, true);
         ops.set_visible(10, false);
@@ -126,7 +162,7 @@ mod tests {
         ops.add_window(10);
         ops.kill(10);
         let mut j = Journal::default();
-        j.record(10, Some(5));
+        j.record(10, Some(5), fid());
         j.set_hidden(10, true);
         j.set_tool_window(10, true);
         ops.log.clear();
@@ -136,10 +172,118 @@ mod tests {
     }
 
     #[test]
+    fn release_while_owner_minimized_ends_visible() {
+        let mut ops = FakeOps::new();
+        ops.add_window(10);
+        let mut j = Journal::default();
+        j.record(10, None, fid());
+        ops.set_owner(10, Some(1)).unwrap();
+        ops.minimize_owner(1);
+        assert!(!ops.visible(10));
+        j.release(10, &mut ops);
+        assert_eq!(ops.owner(10), None);
+        assert!(ops.visible(10), "une fenetre liberee doit toujours finir visible");
+    }
+
+    #[test]
+    fn rescue_from_disk_of_window_hidden_by_owner_minimize() {
+        let dir = std::env::temp_dir().join(format!("det_safety_rescue_{}", std::process::id()));
+        let path = dir.join("state.json");
+        let mut ops = FakeOps::new();
+        ops.add_window(10);
+        let mut j = Journal::default();
+        j.record(10, None, fid());
+        j.save(&path).unwrap();
+        ops.set_owner(10, Some(1)).unwrap();
+        ops.minimize_owner(1);
+        // crash : le cadre meurt minimise ; demarrage suivant.
+        let mut fresh = Journal::load(&path);
+        fresh.rescue_all(&mut ops);
+        assert_eq!(ops.owner(10), None);
+        assert!(ops.visible(10));
+        assert!(fresh.entries.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_all_restores_live_windows_and_original_owner() {
+        let mut ops = FakeOps::new();
+        ops.add_window(5);
+        ops.add_window(10);
+        ops.add_window(11);
+        let mut j = Journal::default();
+        j.record(10, None, fid());
+        ops.set_owner(10, Some(1)).unwrap();
+        j.set_hidden(10, true);
+        ops.set_visible(10, false);
+        j.record(11, Some(5), fid());
+        ops.set_owner(11, Some(1)).unwrap();
+        j.release_all(&mut ops);
+        assert_eq!(ops.owner(10), None);
+        assert_eq!(ops.owner(11), Some(5));
+        assert!(ops.visible(10) && ops.visible(11));
+        assert!(j.entries.is_empty());
+    }
+
+    #[test]
+    fn release_skips_reused_hwnd() {
+        let mut ops = FakeOps::new();
+        ops.add_window(10);
+        let mut j = Journal::default();
+        j.record(10, None, fid());
+        ops.set_owner(10, Some(1)).unwrap();
+        // La fenetre meurt, le HWND est recycle par un autre processus.
+        ops.wins.get_mut(&10).unwrap().identity.pid = 200;
+        ops.log.clear();
+        j.release(10, &mut ops);
+        assert!(ops.log.is_empty(), "fenetre etrangere touchee : {:?}", ops.log);
+        assert_eq!(ops.owner(10), Some(1));
+        assert!(j.entries.is_empty());
+        // Meme chose au sauvetage, et sur une autre classe.
+        let mut j = Journal::default();
+        j.record(10, None, Some(WinIdentity { pid: 200, class: "Other".into(), created: 1 }));
+        j.rescue_all(&mut ops);
+        assert!(ops.log.is_empty());
+        assert!(j.entries.is_empty());
+    }
+
+    #[test]
+    fn entry_without_identity_skipped_at_rescue_released_in_session() {
+        let mut ops = FakeOps::new();
+        ops.add_window(10);
+        ops.set_owner(10, Some(1)).unwrap();
+        let mut j = Journal::default();
+        j.record(10, None, None);
+        j.rescue_all(&mut ops);
+        assert_eq!(ops.owner(10), Some(1), "inverifiable : non touchee au sauvetage");
+        assert!(j.entries.is_empty());
+        let mut j = Journal::default();
+        j.record(10, None, None);
+        j.release(10, &mut ops);
+        assert_eq!(ops.owner(10), None);
+    }
+
+    #[test]
+    fn legacy_state_json_without_identity_loads() {
+        let dir = std::env::temp_dir().join(format!("det_safety_legacy_{}", std::process::id()));
+        let path = dir.join("state.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"entries":{"10":{"original_owner":null,"hidden_by_us":true,"tool_window_added":false}}}"#,
+        )
+        .unwrap();
+        let j = Journal::load(&path);
+        assert_eq!(j.entries[&10].identity, None);
+        assert!(j.entries[&10].hidden_by_us);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn record_keeps_first_original_owner() {
         let mut j = Journal::default();
-        j.record(10, Some(5));
-        j.record(10, Some(99));
+        j.record(10, Some(5), fid());
+        j.record(10, Some(99), fid());
         assert_eq!(j.entries[&10].original_owner, Some(5));
     }
 
@@ -156,9 +300,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("det_safety_test_{}", std::process::id()));
         let path = dir.join("sub").join("state.json");
         let mut j = Journal::default();
-        j.record(10, Some(5));
+        j.record(10, Some(5), fid());
         j.set_hidden(10, true);
-        j.record(11, None);
+        j.record(11, None, fid());
         j.save(&path).unwrap();
         assert_eq!(Journal::load(&path), j);
         std::fs::write(&path, "garbage").unwrap();
