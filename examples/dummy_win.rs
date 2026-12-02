@@ -2,9 +2,10 @@
 //! test instead of a real application (a real app such as Win11 Notepad may restore
 //! the user's own session/unsaved content, which a test must never touch).
 //!
-//! Usage: dummy_win [title] [--icon=class|seticon]   (normal caption, closes and exits
+//! Usage: dummy_win [title] [--icon=class|seticon|both]   (normal caption, closes and exits
 //! on WM_CLOSE). Icon (tab icon tests): `class` = class icon (`hIcon`/`hIconSm`),
-//! `seticon` = `WM_SETICON` only (class icon null, like Chrome / Win11 apps); default:
+//! `seticon` = `WM_SETICON` only (class icon null, like Chrome / Win11 apps), `both` =
+//! class "information" icon + window "warning" icon (the tab must show the window's); default:
 //! none at all (the frame falls back to the exe's icon, which this exe does not have).
 
 use windows::Win32::Foundation::*;
@@ -29,7 +30,7 @@ fn main() {
     let icon = args.iter().find_map(|a| a.strip_prefix("--icon=")).unwrap_or("").to_string();
     let title = args.iter().find(|a| !a.starts_with("--")).cloned().unwrap_or_else(|| "Smoke dummy".into());
     unsafe {
-        let class_icon = if icon == "class" { LoadIconW(None, IDI_INFORMATION).unwrap_or_default() } else { HICON::default() };
+        let class_icon = if icon == "class" || icon == "both" { LoadIconW(None, IDI_INFORMATION).unwrap_or_default() } else { HICON::default() };
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let inst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
         let wc = WNDCLASSEXW {
@@ -60,7 +61,7 @@ fn main() {
         ) else {
             std::process::exit(1);
         };
-        if icon == "seticon" {
+        if icon == "seticon" || icon == "both" {
             let i = LoadIconW(None, IDI_WARNING).unwrap_or_default();
             SendMessageW(h, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(i.0 as isize)));
             SendMessageW(h, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(i.0 as isize)));

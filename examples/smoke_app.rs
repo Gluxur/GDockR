@@ -305,7 +305,7 @@ fn wait_until(secs: u64, mut f: impl FnMut() -> bool) -> bool {
 fn launch_dummy() -> HWND {
     let exe = std::env::current_exe().unwrap().with_file_name("dummy_win.exe");
     assert!(exe.exists(), "missing {} (cargo build --release --examples)", exe.display());
-    // SMOKE_DUMMY_ICON=class|seticon: the dummy shows an icon (tab icon check); the
+    // SMOKE_DUMMY_ICON=class|seticon|both: the dummy shows an icon (tab icon check); the
     // in-process test window never has one (exe fallback, no icon in the smoke exe).
     let mut cmd = vec![exe.to_string_lossy().into_owned(), "Smoke dummy (own process)".into()];
     if let Ok(mode) = std::env::var("SMOKE_DUMMY_ICON") {

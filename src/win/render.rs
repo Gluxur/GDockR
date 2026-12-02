@@ -104,8 +104,9 @@ pub struct Renderer {
     target: Option<ID2D1HwndRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
     formats: Option<Formats>,
-    /// D2D copies of the scene's icons (device-dependent): id -> (pixel size, bitmap).
-    icons: HashMap<u64, (u32, ID2D1Bitmap)>,
+    /// D2D copies of the scene's icons (device-dependent): id -> (pixel size, bitmap);
+    /// `None` = creation failed at that size, not retried before `discard()`.
+    icons: HashMap<u64, (u32, Option<ID2D1Bitmap>)>,
 }
 
 fn color(rgb: u32) -> D2D1_COLOR_F {
@@ -219,14 +220,7 @@ impl Renderer {
                 continue;
             }
             let bmp = super::icon::scaled(icon, px).and_then(|src| unsafe { t.CreateBitmapFromWicBitmap(&src, None) }.ok());
-            match bmp {
-                Some(b) => {
-                    self.icons.insert(icon.id, (px, b));
-                }
-                None => {
-                    self.icons.remove(&icon.id);
-                }
-            }
+            self.icons.insert(icon.id, (px, bmp));
         }
         self.icons.retain(|id, _| used.contains(id));
     }
@@ -242,7 +236,7 @@ impl Renderer {
             return;
         };
         let icons = &self.icons;
-        let bitmap = |i: &Option<TabIcon>| i.as_ref().and_then(|i| icons.get(&i.id)).map(|(_, b)| b.clone());
+        let bitmap = |i: &Option<TabIcon>| i.as_ref().and_then(|i| icons.get(&i.id)).and_then(|(_, b)| b.clone());
         unsafe {
             let image = |bmp: &ID2D1Bitmap, r: Rect, opacity: f32| {
                 t.DrawBitmap(bmp, Some(&rf(r)), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);

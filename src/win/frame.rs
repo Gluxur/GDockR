@@ -22,6 +22,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -822,7 +823,14 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 pub fn run(panic_test: bool) -> i32 {
     unsafe {
         // WIC (tab icons) and the shell need COM on this (UI) thread.
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // Failure (e.g. RPC_E_CHANGED_MODE) only costs the tab icons: logged, not fatal.
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if hr.is_err() {
+            let msg = format!("DockEveryThing: CoInitializeEx failed ({:#010x}): no tab icons
+ ", hr.0);
+            let wide: Vec<u16> = msg.encode_utf16().collect();
+            OutputDebugStringW(PCWSTR(wide.as_ptr()));
+        }
         let Ok(module) = GetModuleHandleW(None) else { return 1 };
         let inst: HINSTANCE = module.into();
         let wc = WNDCLASSEXW {

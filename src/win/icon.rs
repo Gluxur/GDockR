@@ -1,11 +1,12 @@
 //! Docked application's icon, shown left of its tab title.
 //!
 //! Acquisition NEVER blocks on a hung or busy application:
-//! 1. class icons (`GetClassLongPtrW`, no message sent);
-//! 2. `WM_GETICON` through `SendMessageTimeoutW(SMTO_ABORTIFHUNG | SMTO_BLOCK, 50 ms)`,
-//!    only if the window is not already hung, and stopped at the first timeout: the frame
-//!    stalls at most 50 ms, once per docked window (many apps, e.g. Chrome or Win11 apps,
-//!    set their icon with `WM_SETICON` only, leaving the class icon null);
+//! 1. the window's own icon: `WM_GETICON` through `SendMessageTimeoutW(SMTO_ABORTIFHUNG |
+//!    SMTO_BLOCK, 50 ms)`, only if the window is not already hung, and stopped at the
+//!    first timeout: the frame stalls at most 50 ms, once per docked window. First because
+//!    it is what the caption and the taskbar show (apps with a generic class icon set their
+//!    real one with `WM_SETICON`; Chrome / Win11 apps leave the class icon null);
+//! 2. class icons (`GetClassLongPtrW`, no message sent);
 //! 3. the executable's icon (`QueryFullProcessImageNameW` + `ExtractIconExW`; the icons
 //!    returned are ours and destroyed after conversion).
 //!
@@ -43,10 +44,10 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// none. `large` (DPI scale > 1): try the 32 px icons first, so the 16 DIP icon is
 /// downscaled rather than upscaled.
 pub fn fetch(h: Hwnd, large: bool) -> Option<TabIcon> {
-    if let Some(icon) = class_icon(h, large).and_then(|i| convert(i, false)) {
+    if let Some(icon) = message_icon(h, large).and_then(|i| convert(i, false)) {
         return Some(icon);
     }
-    if let Some(icon) = message_icon(h, large).and_then(|i| convert(i, false)) {
+    if let Some(icon) = class_icon(h, large).and_then(|i| convert(i, false)) {
         return Some(icon);
     }
     exe_icon(h, large).and_then(|i| convert(i, true))
