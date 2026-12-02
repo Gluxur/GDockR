@@ -961,6 +961,80 @@ mod tests {
         assert!(c.bands.is_empty());
     }
 
+    fn stacked() -> (Layout, Rect) {
+        let mut l = Layout::new();
+        l.dock(1, DropTarget::Root);
+        l.dock(2, DropTarget::Group { group: g(&l, 1), side: Some(Side::Bottom) });
+        (l, Rect::new(0, 0, 1000, 806))
+    }
+
+    #[test]
+    fn unpin_right_group_reserves_right_band() {
+        let (mut l, client) = two_groups();
+        let g2 = g(&l, 2);
+        assert_eq!(l.unpin(g2, client, &M), Some(Side::Right));
+        let c = l.compute(client, &M);
+        assert_eq!(c.bands[0].side, Side::Right);
+        assert_eq!(c.bands[0].rect, Rect::new(982, 0, 24, 800));
+        assert_eq!(c.inner, Rect::new(0, 0, 982, 800));
+    }
+
+    #[test]
+    fn unpin_top_group_reserves_top_band() {
+        let (mut l, client) = stacked();
+        let g1 = g(&l, 1);
+        assert_eq!(l.unpin(g1, client, &M), Some(Side::Top));
+        let c = l.compute(client, &M);
+        assert_eq!(c.bands[0].side, Side::Top);
+        assert_eq!(c.bands[0].rect, Rect::new(0, 0, 1000, 24));
+        assert_eq!(c.inner, Rect::new(0, 24, 1000, 782));
+    }
+
+    #[test]
+    fn unpin_bottom_group_reserves_bottom_band() {
+        let (mut l, client) = stacked();
+        let g2 = g(&l, 2);
+        assert_eq!(l.unpin(g2, client, &M), Some(Side::Bottom));
+        let c = l.compute(client, &M);
+        assert_eq!(c.bands[0].side, Side::Bottom);
+        assert_eq!(c.bands[0].rect, Rect::new(0, 782, 1000, 24));
+        assert_eq!(c.inner, Rect::new(0, 0, 1000, 782));
+    }
+
+    #[test]
+    fn pin_with_anchor_gone_but_tree_nonempty_uses_frame_edge_side() {
+        let mut l = Layout::new();
+        l.dock(1, DropTarget::Root);
+        l.dock(2, DropTarget::Group { group: g(&l, 1), side: Some(Side::Right) });
+        l.dock(3, DropTarget::Group { group: g(&l, 2), side: Some(Side::Right) });
+        let client = Rect::new(0, 0, 1012, 800);
+        let g1 = g(&l, 1);
+        assert_eq!(l.unpin(g1, client, &M), Some(Side::Left));
+        l.remove(2);
+        assert!(l.pin(g1));
+        let c = l.compute(client, &M);
+        assert_eq!(c.groups.len(), 2);
+        let a = c.groups.iter().find(|x| x.id == g1).unwrap();
+        let b = c.groups.iter().find(|x| x.slots == vec![3]).unwrap();
+        assert!(a.content.x < b.content.x);
+        assert!(a.content.w < b.content.w, "quart du cadre a gauche");
+    }
+
+    #[test]
+    fn group_id_slots_and_active_preserved_across_unpin_pin() {
+        let (mut l, client) = two_groups();
+        l.dock(3, DropTarget::Group { group: g(&l, 1), side: None });
+        let g1 = g(&l, 1);
+        l.activate(1);
+        l.unpin(g1, client, &M);
+        assert!(l.pin(g1));
+        let c = l.compute(client, &M);
+        let a = c.groups.iter().find(|x| x.id == g1).expect("meme GroupId");
+        assert_eq!(a.slots, vec![1, 3]);
+        assert_eq!(a.active, 0);
+        assert_eq!(g(&l, 3), g1);
+    }
+
     #[test]
     fn unpin_last_group_keeps_band_and_root_dock_works() {
         let mut l = Layout::new();

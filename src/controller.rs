@@ -314,6 +314,9 @@ impl<O: WindowOps> Controller<O> {
     }
 
     fn undock(&mut self, h: Hwnd, slot: SlotId) {
+        if self.panel_window() == Some(h) {
+            self.layout.close_panel();
+        }
         self.layout.remove(slot);
         self.journal.release(h, &mut self.ops);
         self.slots.remove(&slot);
@@ -576,7 +579,11 @@ impl<O: WindowOps> Controller<O> {
         if self.closing.is_some() || self.drag != DragState::Idle {
             return;
         }
-        let Some(panel) = self.panel_window() else { return };
+        let Some(panel) = self.panel_window() else {
+            // Panneau ouvert sans fenetre (onglet grise) : rien a garder.
+            self.close_panel();
+            return;
+        };
         // La fenetre du panneau ou une de ses boites (Enregistrer sous, Rechercher...) :
         // chaine des proprietaires remontee, bornee (cycles).
         let mut cur = Some(h);
@@ -1516,6 +1523,41 @@ mod tests {
         assert_eq!(c.panel_window(), Some(12));
         assert!(c.ops.visible(12) && !c.ops.visible(10));
         assert_eq!(c.ops.rect(12), Some(panel_content_screen(&c)));
+    }
+
+    #[test]
+    fn undock_open_panel_window_with_siblings_closes_panel_first() {
+        let (mut c, g1) = two_groups();
+        drop_on(&mut c, 12, DropTarget::Group { group: g1, side: None });
+        c.on_pin_clicked(g1);
+        c.on_band_tab(c.by_hwnd[&10]);
+        assert_eq!(c.panel_window(), Some(10));
+        let origin = panel_content_screen(&c);
+        c.on_drag_start(10, true, origin);
+        let moved = Rect::new(origin.x + 200, origin.y + 100, origin.w, origin.h);
+        c.ops.log.clear();
+        c.on_drag_end(10, Point { x: 5, y: 5 }, moved);
+        assert!(c.slot_of(10).is_none());
+        assert_eq!(c.panel_window(), None);
+        assert!(c.layout.open_panel_slot().is_none());
+        assert!(!c.ops.log.iter().any(|l| l == "set_visible:12:true"), "{:?}", c.ops.log);
+    }
+
+    #[test]
+    fn foreground_closes_panel_whose_active_slot_is_greyed() {
+        let (mut c, g1) = two_groups();
+        drop_on(&mut c, 12, DropTarget::Group { group: g1, side: None });
+        c.on_pin_clicked(g1);
+        let s10 = c.by_hwnd[&10];
+        c.on_band_tab(s10);
+        c.ops.kill(10);
+        c.on_destroyed(10);
+        c.on_band_tab(s10);
+        assert_eq!(c.layout.open_panel_slot(), Some(s10));
+        assert_eq!(c.panel_window(), None);
+        c.on_foreground(11);
+        assert_eq!(c.layout.open_panel_slot(), None);
+        assert!(c.computed().panel.is_none());
     }
 
     #[test]
