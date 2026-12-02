@@ -8,7 +8,7 @@ use crate::guides::{self, Guide};
 use crate::layout::{Computed, DropTarget, GroupId, Layout, Metrics, SlotId, SplitterId};
 use crate::ops::{Hwnd, WindowOps};
 use crate::safety::Journal;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -76,6 +76,8 @@ pub struct Controller<O: WindowOps> {
     closing: Option<Instant>,
     /// Derniere restauration `on_minmax` par fenetre (limitation de frequence).
     minmax_last: HashMap<Hwnd, Instant>,
+    /// Restaurations differees (evenement arrive avant la fin de l'intervalle).
+    minmax_pending: HashSet<Hwnd>,
 }
 
 fn metrics(scale: f32) -> Metrics {
@@ -109,6 +111,7 @@ impl<O: WindowOps> Controller<O> {
             minimized: false,
             closing: None,
             minmax_last: HashMap::new(),
+            minmax_pending: HashSet::new(),
         }
     }
 
@@ -459,17 +462,52 @@ impl<O: WindowOps> Controller<O> {
 
     /// Fenetre dockee minimisee/maximisee par sa propre barre de titre : restauree et
     /// replacee. Ignore les fenetres non dockees et celle en cours de glisser.
-    /// Au plus une fois par fenetre toutes les 500 ms (`now` injecte : tests deterministes).
+    /// Au plus une fois par fenetre toutes les 500 ms (`now` injecte : tests
+    /// deterministes) ; un evenement plus rapproche est DIFFERE (`minmax_tick` a
+    /// `next_minmax_deadline`), jamais perdu.
     pub fn on_minmax(&mut self, h: Hwnd, now: Instant) {
         if !self.by_hwnd.contains_key(&h) || self.dragged() == Some(h) {
             return;
         }
         if self.minmax_last.get(&h).is_some_and(|&t| now.saturating_duration_since(t) < MINMAX_INTERVAL) {
+            self.minmax_pending.insert(h);
             return;
         }
-        self.minmax_last.retain(|&w, &mut t| now.saturating_duration_since(t) < MINMAX_INTERVAL && w != h);
+        let pending = &self.minmax_pending;
+        self.minmax_last.retain(|w, &mut t| pending.contains(w) || now.saturating_duration_since(t) < MINMAX_INTERVAL);
         self.minmax_last.insert(h, now);
+        self.minmax_pending.remove(&h);
         self.relayout();
+    }
+
+    /// Prochaine echeance d'une restauration differee (`None` : rien en attente, le
+    /// cadre n'arme aucun timer).
+    pub fn next_minmax_deadline(&self) -> Option<Instant> {
+        self.minmax_pending.iter().filter_map(|h| self.minmax_last.get(h)).map(|&t| t + MINMAX_INTERVAL).min()
+    }
+
+    /// Applique les restaurations differees dont l'echeance est passee (un relayout
+    /// restaure toutes les fenetres placees). Les fenetres plus dockees sont oubliees.
+    pub fn minmax_tick(&mut self, now: Instant) {
+        let pending: Vec<Hwnd> = self.minmax_pending.iter().copied().collect();
+        let mut due = false;
+        for h in pending {
+            if !self.by_hwnd.contains_key(&h) {
+                self.minmax_pending.remove(&h);
+                self.minmax_last.remove(&h);
+                continue;
+            }
+            if self.minmax_last.get(&h).is_none_or(|&t| now.saturating_duration_since(t) >= MINMAX_INTERVAL) {
+                self.minmax_pending.remove(&h);
+                if self.dragged() != Some(h) {
+                    self.minmax_last.insert(h, now);
+                    due = true;
+                }
+            }
+        }
+        if due {
+            self.relayout();
+        }
     }
 
     pub fn on_tab_clicked(&mut self, slot: SlotId) {
@@ -531,15 +569,25 @@ impl<O: WindowOps> Controller<O> {
         self.relayout();
     }
 
-    /// Comportement VS : toute autre fenetre au premier plan ferme le panneau.
+    /// Comportement VS : toute autre fenetre au premier plan ferme le panneau, sauf
+    /// celles possedees (directement ou non) par la fenetre du panneau.
     /// Ignore pendant la fermeture et pendant un glisser.
     pub fn on_foreground(&mut self, h: Hwnd) {
         if self.closing.is_some() || self.drag != DragState::Idle {
             return;
         }
-        if self.layout.open_panel_slot().is_some() && self.panel_window() != Some(h) {
-            self.close_panel();
+        let Some(panel) = self.panel_window() else { return };
+        // La fenetre du panneau ou une de ses boites (Enregistrer sous, Rechercher...) :
+        // chaine des proprietaires remontee, bornee (cycles).
+        let mut cur = Some(h);
+        for _ in 0..8 {
+            match cur {
+                Some(w) if w == panel => return,
+                Some(w) => cur = self.ops.owner(w),
+                None => break,
+            }
         }
+        self.close_panel();
     }
 
     /// `pos_px` en coordonnees client (position de la poignee du panneau).
@@ -1164,29 +1212,44 @@ mod tests {
         let g10 = group_of_hwnd(&c, 10);
         drop_on(&mut c, 11, DropTarget::Group { group: g10, side: Some(Side::Right) });
         let t0 = Instant::now();
+        let ms = |v: u64| t0 + Duration::from_millis(v);
         let restores = |c: &Controller<FakeOps>, h: Hwnd| {
             c.ops.log.iter().filter(|l| **l == format!("restore_if_minmax:{h}")).count()
         };
         c.ops.log.clear();
+        assert_eq!(c.next_minmax_deadline(), None, "rien en attente : pas de timer");
         c.ops.set_minmax(10, true);
         c.on_minmax(10, t0);
         assert_eq!(restores(&c, 10), 1);
         assert!(!c.ops.minmax(10));
-        // Re-maximisee aussitot : pas de nouvelle restauration avant 500 ms.
+        assert_eq!(c.next_minmax_deadline(), None);
+        // Re-maximisee aussitot : differee (pas perdue) jusqu'a 500 ms apres la restauration.
         c.ops.set_minmax(10, true);
-        c.on_minmax(10, t0 + Duration::from_millis(100));
-        c.on_minmax(10, t0 + Duration::from_millis(499));
+        c.on_minmax(10, ms(100));
+        c.on_minmax(10, ms(499));
         assert_eq!(restores(&c, 10), 1);
         assert!(c.ops.minmax(10));
-        // Une autre fenetre n'est pas limitee par la premiere...
+        assert_eq!(c.next_minmax_deadline(), Some(ms(500)));
+        c.minmax_tick(ms(499));
+        assert!(c.ops.minmax(10), "pas encore");
+        c.minmax_tick(ms(500));
+        assert!(!c.ops.minmax(10), "restauree a l'echeance");
+        assert_eq!(restores(&c, 10), 2);
+        assert_eq!(c.next_minmax_deadline(), None);
+        // Une autre fenetre n'est pas limitee par la premiere.
         c.ops.set_minmax(11, true);
-        c.on_minmax(11, t0 + Duration::from_millis(200));
+        c.on_minmax(11, ms(600));
         assert!(!c.ops.minmax(11));
-        // ... et le relayout de 11 a aussi restaure 10 (meme batch).
-        assert!(!c.ops.minmax(10));
-        c.ops.set_minmax(10, true);
-        c.on_minmax(10, t0 + Duration::from_millis(500));
-        assert!(!c.ops.minmax(10), "apres 500 ms : de nouveau restauree");
+        // Fenetre en attente puis non dockee : rien a refaire.
+        c.ops.set_minmax(11, true);
+        c.on_minmax(11, ms(700));
+        assert!(c.next_minmax_deadline().is_some());
+        let s11 = c.by_hwnd[&11];
+        c.on_drag_start(11, true, WR);
+        c.on_drag_end(11, Point { x: 5000, y: 5000 }, Rect::new(4000, 4000, 400, 300));
+        assert!(c.slot(s11).is_none(), "11 libere");
+        c.minmax_tick(ms(1200));
+        assert_eq!(c.next_minmax_deadline(), None);
     }
 
     // ---- auto-hide -------------------------------------------------------
@@ -1308,6 +1371,28 @@ mod tests {
         assert!(!c.ops.visible(10));
         assert!(c.journal.entries[&10].hidden_by_us);
         assert!(c.ops.visible(11));
+    }
+
+    #[test]
+    fn foreground_of_panel_dialog_keeps_panel_open() {
+        use crate::ops::FakeWin;
+        let (mut c, _) = panel_open();
+        let s10 = c.by_hwnd[&10];
+        c.ops.add(20, FakeWin { owner: Some(10), ..Default::default() });
+        c.ops.add(21, FakeWin { owner: Some(20), ..Default::default() });
+        c.on_foreground(20);
+        assert_eq!(c.panel_window(), Some(10), "boite de dialogue de la fenetre du panneau");
+        c.on_foreground(21);
+        assert_eq!(c.panel_window(), Some(10), "proprietaire indirect");
+        // Cycle de proprietaires : borne, et le panneau se ferme.
+        c.ops.add(40, FakeWin { owner: Some(41), ..Default::default() });
+        c.ops.add(41, FakeWin { owner: Some(40), ..Default::default() });
+        c.on_foreground(40);
+        assert_eq!(c.panel_window(), None);
+        c.on_band_tab(s10);
+        c.ops.add(30, FakeWin::default());
+        c.on_foreground(30);
+        assert_eq!(c.panel_window(), None, "fenetre sans rapport : fermeture");
     }
 
     #[test]

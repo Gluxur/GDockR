@@ -52,6 +52,8 @@ const TIMER_DRAG: usize = 1;
 const TIMER_SHUTDOWN: usize = 2;
 /// Band tab hover (`panel.rs`): armed only while the cursor rests on a band tab.
 const TIMER_HOVER: usize = 3;
+/// One-shot: deferred `on_minmax` restore due (armed only while one is pending).
+const TIMER_MINMAX: usize = 4;
 const DRAG_TICK_MS: u32 = 16;
 const SHUTDOWN_TICK_MS: u32 = 100;
 /// Deferred frame sync + repaint (posted when a sync was skipped by re-entrancy).
@@ -105,6 +107,7 @@ struct AppState {
     mouse: Mouse,
     drag_timer: bool,
     shutdown_timer: bool,
+    minmax_timer: bool,
     /// Last (client in screen coords, scale, minimized) given to the controller.
     frame: (Rect, f32, bool),
     panic_test: bool,
@@ -206,13 +209,33 @@ impl AppState {
 
     fn refresh_title(&mut self, h: Hwnd) -> bool {
         let Some(slot) = self.ctl.slot_of(h) else { return false };
-        // None: no answer within 200 ms (hung) -> keep the previous title.
-        let Some(title) = window_title(h) else { return false };
+        // Non-blocking read (no message sent to the window, see `window_title`).
+        let title = window_title(h);
         if self.ctl.slot(slot).is_some_and(|s| s.title == title) {
             return false;
         }
         self.ctl.on_set_title(h, title);
         true
+    }
+
+    /// One-shot timer at the controller's next deferred min/max restore; none at rest.
+    fn arm_minmax_timer(&mut self) {
+        match self.ctl.next_minmax_deadline() {
+            Some(d) => {
+                let ms = d.saturating_duration_since(Instant::now()).as_millis().clamp(1, 1000) as u32;
+                unsafe {
+                    SetTimer(Some(self.hwnd), TIMER_MINMAX, ms, None);
+                }
+                self.minmax_timer = true;
+            }
+            None if self.minmax_timer => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_MINMAX);
+                }
+                self.minmax_timer = false;
+            }
+            None => {}
+        }
     }
 
     /// Ends the drag of `h` at the current cursor; post-dock title / post-undock focus.
@@ -509,6 +532,7 @@ impl AppState {
         if let Mouse::TabDrag { hwnd, .. } = std::mem::replace(&mut self.mouse, Mouse::Idle) {
             self.finish_drag(hwnd);
         }
+        self.cancel_hover();
         self.restore_if_iconic();
         self.ctl.begin_shutdown(Instant::now());
         self.set_drag_timer(false);
@@ -572,6 +596,7 @@ impl AppState {
                 for ev in events {
                     self.on_track(ev);
                 }
+                self.arm_minmax_timer();
             }
             WM_RESYNC => self.sync_frame(true),
             // Let DefWindowProc also emit WM_SIZE / WM_MOVE.
@@ -618,6 +643,11 @@ impl AppState {
             WM_TIMER => match wp.0 {
                 TIMER_DRAG => self.drag_tick(),
                 TIMER_HOVER => self.hover_tick(),
+                TIMER_MINMAX => {
+                    self.ctl.minmax_tick(Instant::now());
+                    invalidate(self.hwnd);
+                    self.arm_minmax_timer();
+                }
                 TIMER_SHUTDOWN if self.ctl.shutdown_tick(Instant::now()) => {
                     unsafe {
                         let _ = KillTimer(Some(self.hwnd), TIMER_SHUTDOWN);
@@ -645,11 +675,13 @@ impl AppState {
                     let _ = KillTimer(Some(self.hwnd), TIMER_DRAG);
                     let _ = KillTimer(Some(self.hwnd), TIMER_SHUTDOWN);
                     let _ = KillTimer(Some(self.hwnd), TIMER_HOVER);
+                    let _ = KillTimer(Some(self.hwnd), TIMER_MINMAX);
                     PostQuitMessage(0);
                 }
                 self.drag_timer = false;
                 self.shutdown_timer = false;
                 self.hover = None;
+                self.minmax_timer = false;
                 self.tray.remove();
                 if let Some(o) = &mut self.overlay {
                     o.hide();
@@ -806,6 +838,7 @@ pub fn run(panic_test: bool) -> i32 {
             mouse: Mouse::Idle,
             drag_timer: false,
             shutdown_timer: false,
+            minmax_timer: false,
             frame: (Rect::default(), 1.0, false),
             panic_test,
             taskbar_created: tray::taskbar_created_msg(),

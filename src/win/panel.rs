@@ -306,6 +306,9 @@ impl AppState {
             return;
         };
         self.cancel_hover();
+        if self.ctl.is_closing() {
+            return;
+        }
         let p = self.to_client(super::cursor_pos());
         if matches!(self.mouse, Mouse::Idle) && frame_hit(&self.ctl.computed(), p, self.scale()) == FrameHit::BandTab(s) {
             self.ctl.on_band_tab(s);
