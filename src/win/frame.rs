@@ -318,7 +318,7 @@ impl AppState {
                 let grab = if horizontal { p.x - g.rect.x } else { p.y - g.rect.y };
                 Mouse::Splitter { id, horizontal, grab }
             }
-            FrameHit::None => return,
+            FrameHit::None | FrameHit::Pin(_) | FrameHit::BandTab(_) => return, // wired in a later task
         };
         unsafe {
             SetCapture(self.hwnd);
