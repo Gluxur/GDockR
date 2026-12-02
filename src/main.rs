@@ -2,6 +2,7 @@
 
 mod config;
 mod geom;
+mod guides;
 mod layout;
 
 fn main() {}

@@ -29,6 +29,7 @@ pub enum DropTarget {
     FrameEdge(Side),
 }
 
+#[derive(Clone, Debug)]
 pub struct Metrics {
     pub tab_strip_h: i32,
     pub splitter: i32,
@@ -41,6 +42,7 @@ pub struct SplitterId {
     pub index: usize,
 }
 
+#[derive(Clone, Debug)]
 pub struct GroupGeom {
     pub id: GroupId,
     pub strip: Rect,
@@ -49,12 +51,14 @@ pub struct GroupGeom {
     pub active: usize,
 }
 
+#[derive(Clone, Debug)]
 pub struct SplitterGeom {
     pub id: SplitterId,
     pub rect: Rect,
     pub orientation: Orientation,
 }
 
+#[derive(Clone, Debug)]
 pub struct Computed {
     pub groups: Vec<GroupGeom>,
     pub splitters: Vec<SplitterGeom>,
