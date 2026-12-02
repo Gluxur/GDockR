@@ -208,7 +208,8 @@ impl<O: WindowOps> Controller<O> {
     /// bouge depuis le debut du glisser deplace le separateur qui touche ce bord de la
     /// region du groupe (bande + contenu ; pour un arbre imbrique c'est le bon ancetre),
     /// ou la poignee du panneau auto-hide ouvert. Bord sur le cadre : ignore.
-    /// true si la disposition a ete modifiee.
+    /// true seulement si la geometrie a reellement change (separateurs ou panneau) :
+    /// un tick sans mouvement de bord ne relance pas de placement inter-processus.
     fn resize_box(&mut self, slot: SlotId, r: Rect) -> bool {
         let s = self.drag_start;
         let moved = |a: i32, b: i32| (a - b).abs() > EDGE_TOL;
@@ -238,8 +239,9 @@ impl<O: WindowOps> Controller<O> {
                 Side::Bottom if top => t - p.group.strip.h,
                 _ => return false,
             };
+            let before = p.group.content;
             self.layout.set_panel_extent(pos, client, &m);
-            return true;
+            return self.computed().panel.is_some_and(|p| p.group.content != before);
         }
         let Some(g) = c.groups.iter().find(|g| g.slots.contains(&slot)) else { return false };
         let region = Rect::new(g.strip.x, g.strip.y, g.strip.w, g.strip.h + g.content.h);
@@ -272,10 +274,14 @@ impl<O: WindowOps> Controller<O> {
             };
             moves.push((sp.id.clone(), pos));
         }
+        if moves.is_empty() {
+            return false;
+        }
         for (id, pos) in &moves {
             self.layout.drag_splitter(id, *pos, client, &m);
         }
-        !moves.is_empty()
+        let rects = |c: &Computed| c.splitters.iter().map(|s| s.rect).collect::<Vec<_>>();
+        rects(&self.computed()) != rects(&c)
     }
 
     fn relayout(&mut self) {
@@ -453,7 +459,8 @@ impl<O: WindowOps> Controller<O> {
             return false;
         }
         if let Some(r) = window_rect {
-            self.resizing = is_resize(self.drag_start, r);
+            // Collant : un bord deja parti garde le redimensionnement jusqu'a la fin.
+            self.resizing = is_resize(self.drag_start, r) || self.resize_edges.iter().any(|&e| e);
         }
         if !self.resizing {
             self.update_overlay(cursor);
@@ -1722,9 +1729,27 @@ mod tests {
         c.on_drag_end(h, cursor, to);
     }
 
+    /// Hwnds de chaque `place:[..]` du journal des ops.
+    fn placed(c: &Controller<FakeOps>) -> Vec<Vec<Hwnd>> {
+        place_entries(c)
+            .iter()
+            .map(|l| {
+                let ids = l.trim_start_matches("place:[").trim_end_matches(']');
+                ids.split(',').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect()
+            })
+            .collect()
+    }
+
     /// Cote a cote : 10 a gauche, 11 a droite.
     fn side_by_side() -> Controller<FakeOps> {
-        let (c, _) = two_groups();
+        side_by_side_at(1.0)
+    }
+
+    fn side_by_side_at(scale: f32) -> Controller<FakeOps> {
+        let mut c = ctl();
+        c.on_frame_changed(SCREEN, scale, false);
+        drop_on(&mut c, 10, DropTarget::Root);
+        drop_on(&mut c, 11, DropTarget::FrameEdge(Side::Right));
         let (a, b) = (c.ops.rect(10).unwrap(), c.ops.rect(11).unwrap());
         assert!(a.x + a.w < b.x);
         c
@@ -1732,13 +1757,120 @@ mod tests {
 
     /// Empiles : 10 en haut, 11 en bas.
     fn stacked() -> Controller<FakeOps> {
+        stacked_at(1.0)
+    }
+
+    fn stacked_at(scale: f32) -> Controller<FakeOps> {
         let mut c = ctl();
-        c.on_frame_changed(SCREEN, 1.0, false);
+        c.on_frame_changed(SCREEN, scale, false);
         drop_on(&mut c, 10, DropTarget::Root);
         drop_on(&mut c, 11, DropTarget::FrameEdge(Side::Bottom));
         let (a, b) = (c.ops.rect(10).unwrap(), c.ops.rect(11).unwrap());
         assert!(a.y + a.h < b.y);
         c
+    }
+
+    #[test]
+    fn edge_resize_back_near_start_stays_resizing_and_followed() {
+        let mut c = side_by_side();
+        let (a, b) = (c.ops.rect(10).unwrap(), c.ops.rect(11).unwrap());
+        c.on_drag_start(11, true, b);
+        let far = Rect::new(b.x - 50, b.y, b.w + 50, b.h);
+        c.on_drag_move(far.center(), Some(far));
+        // Retour pres du depart (taille dans RESIZE_TOL) : toujours un redimensionnement.
+        let near = Rect::new(b.x - 3, b.y, b.w + 3, b.h);
+        c.on_drag_move(Point { x: near.x, y: near.center().y }, Some(near));
+        assert_eq!(*c.overlay(), OverlayState::default(), "pas de guides en cours de redimensionnement");
+        assert_eq!(c.ops.rect(10), Some(Rect::new(a.x, a.y, a.w - 3, a.h)), "la boite suit");
+        c.on_drag_end(11, near.center(), near);
+        assert_eq!(c.ops.rect(11), Some(near));
+    }
+
+    #[test]
+    fn edge_resize_same_rect_twice_does_not_relayout() {
+        let mut c = side_by_side();
+        let b = c.ops.rect(11).unwrap();
+        c.on_drag_start(11, true, b);
+        let to = Rect::new(b.x - 50, b.y, b.w + 50, b.h);
+        assert!(c.on_drag_move(to.center(), Some(to)));
+        c.ops.log.clear();
+        assert!(!c.on_drag_move(to.center(), Some(to)), "rien n'a change");
+        assert!(placed(&c).is_empty(), "{:?}", placed(&c));
+        c.on_drag_end(11, to.center(), to);
+    }
+
+    #[test]
+    fn edge_resize_corner_moves_two_splitters() {
+        // H[V[10, 12], 11] : coin bas-droit de 10.
+        let mut c = side_by_side();
+        let g1 = group_of_hwnd(&c, 10);
+        drop_on(&mut c, 12, DropTarget::Group { group: g1, side: Some(Side::Bottom) });
+        let (a, b, d) = (c.ops.rect(10).unwrap(), c.ops.rect(11).unwrap(), c.ops.rect(12).unwrap());
+        edge_resize(&mut c, 10, Rect::new(a.x, a.y, a.w + 30, a.h + 20));
+        assert_eq!(c.ops.rect(10), Some(Rect::new(a.x, a.y, a.w + 30, a.h + 20)));
+        assert_eq!(c.ops.rect(11), Some(Rect::new(b.x + 30, b.y, b.w - 30, b.h)));
+        assert_eq!(c.ops.rect(12), Some(Rect::new(d.x, d.y + 20, d.w + 30, d.h - 20)));
+    }
+
+    #[test]
+    fn edge_resize_in_tabbed_group() {
+        let mut c = side_by_side();
+        let g2 = group_of_hwnd(&c, 11);
+        drop_on(&mut c, 12, DropTarget::Group { group: g2, side: None });
+        let active = if c.ops.visible(12) { 12 } else { 11 };
+        let other = 23 - active;
+        let (a, b) = (c.ops.rect(10).unwrap(), c.ops.rect(active).unwrap());
+        edge_resize(&mut c, active, Rect::new(b.x - 50, b.y, b.w + 50, b.h));
+        assert_eq!(c.ops.rect(10), Some(Rect::new(a.x, a.y, a.w - 50, a.h)));
+        assert_eq!(c.ops.rect(active), Some(Rect::new(b.x - 50, b.y, b.w + 50, b.h)));
+        assert!(!c.ops.visible(other), "l'onglet inactif reste cache");
+        assert_eq!(group_of_hwnd(&c, other), group_of_hwnd(&c, active));
+    }
+
+    #[test]
+    fn edge_resize_at_scale_1_5() {
+        let mut c = side_by_side_at(1.5);
+        let (a, b) = (c.ops.rect(10).unwrap(), c.ops.rect(11).unwrap());
+        assert_eq!(b.x - (a.x + a.w), 9, "separateur 6 DIP a 150 %");
+        edge_resize(&mut c, 11, Rect::new(b.x - 50, b.y, b.w + 50, b.h));
+        assert_eq!(c.ops.rect(10), Some(Rect::new(a.x, a.y, a.w - 50, a.h)));
+        assert_eq!(c.ops.rect(11), Some(Rect::new(b.x - 50, b.y, b.w + 50, b.h)));
+
+        let mut c = stacked_at(1.5);
+        let (a, b) = (c.ops.rect(10).unwrap(), c.ops.rect(11).unwrap());
+        edge_resize(&mut c, 11, Rect::new(b.x, b.y - 30, b.w, b.h + 30));
+        assert_eq!(c.ops.rect(10), Some(Rect::new(a.x, a.y, a.w, a.h - 30)));
+        assert_eq!(c.ops.rect(11), Some(Rect::new(b.x, b.y - 30, b.w, b.h + 30)));
+    }
+
+    #[test]
+    fn edge_resize_right_panel_left_edge() {
+        let (mut c, _) = two_groups();
+        let g2 = group_of_hwnd(&c, 11);
+        c.on_pin_clicked(g2);
+        c.on_band_tab(c.by_hwnd[&11]);
+        let panel = c.computed().panel.unwrap();
+        assert_eq!(panel.side, Side::Right);
+        let w0 = panel.group.content.w;
+        let r = c.ops.rect(11).unwrap();
+        edge_resize(&mut c, 11, Rect::new(r.x - 40, r.y, r.w + 40, r.h));
+        assert_eq!(c.computed().panel.unwrap().group.content.w, w0 + 40);
+        assert_eq!(c.ops.rect(11), Some(Rect::new(r.x - 40, r.y, r.w + 40, r.h)));
+    }
+
+    #[test]
+    fn edge_resize_bottom_panel_top_edge() {
+        let mut c = stacked();
+        let g2 = group_of_hwnd(&c, 11);
+        c.on_pin_clicked(g2);
+        c.on_band_tab(c.by_hwnd[&11]);
+        let panel = c.computed().panel.unwrap();
+        assert_eq!(panel.side, Side::Bottom);
+        let h0 = panel.group.content.h;
+        let r = c.ops.rect(11).unwrap();
+        edge_resize(&mut c, 11, Rect::new(r.x, r.y - 40, r.w, r.h + 40));
+        assert_eq!(c.computed().panel.unwrap().group.content.h, h0 + 40);
+        assert_eq!(c.ops.rect(11), Some(Rect::new(r.x, r.y - 40, r.w, r.h + 40)));
     }
 
     #[test]
@@ -1816,11 +1948,11 @@ mod tests {
         c.ops.wins.get_mut(&11).unwrap().rect = Some(to);
         c.on_drag_move(to.center(), Some(to));
         assert_eq!(c.ops.rect(10), Some(Rect::new(a.x, a.y, a.w - 50, a.h)), "le voisin suit en direct");
-        assert!(!place_entries(&c).is_empty());
+        assert!(!placed(&c).is_empty());
         assert!(
-            place_entries(&c).iter().all(|l| !l.contains("11")),
+            placed(&c).iter().all(|b| !b.contains(&11)),
             "la fenetre redimensionnee n'est pas placee pendant la boucle: {:?}",
-            place_entries(&c)
+            placed(&c)
         );
         c.on_drag_end(11, to.center(), to);
         assert_eq!(c.ops.rect(11), Some(to));
