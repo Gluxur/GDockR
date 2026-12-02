@@ -5,7 +5,7 @@
 use crate::config::{OWNER_MODE, OwnerMode};
 use crate::geom::{Point, Rect};
 use crate::guides::{self, Guide};
-use crate::layout::{Computed, DropTarget, Layout, Metrics, SlotId, SplitterId};
+use crate::layout::{Computed, DropTarget, GroupId, Layout, Metrics, SlotId, SplitterId};
 use crate::ops::{Hwnd, WindowOps};
 use crate::safety::Journal;
 use std::collections::HashMap;
@@ -138,12 +138,20 @@ impl<O: WindowOps> Controller<O> {
     }
 
     /// Rectangle ecran de l'emplacement d'un slot (contenu de son groupe).
+    /// Slot replie : contenu du panneau s'il en est la fenetre active, sinon sa bande.
     fn slot_rect(&self, slot: SlotId) -> Option<Rect> {
-        self.computed()
-            .groups
-            .into_iter()
+        let c = self.computed();
+        if self.layout.open_panel_slot() == Some(slot)
+            && let Some(p) = &c.panel
+        {
+            return Some(offset(p.group.content, self.client_screen));
+        }
+        c.groups
+            .iter()
             .find(|g| g.slots.contains(&slot))
-            .map(|g| offset(g.content, self.client_screen))
+            .map(|g| g.content)
+            .or_else(|| c.bands.iter().find(|b| b.groups.iter().any(|(_, s)| s.contains(&slot))).map(|b| b.rect))
+            .map(|r| offset(r, self.client_screen))
     }
 
     fn update_overlay(&mut self, cursor: Point) {
@@ -214,6 +222,31 @@ impl<O: WindowOps> Controller<O> {
                 }
             }
         }
+        // Groupes auto-hide : tout est cache sauf la fenetre active du panneau ouvert,
+        // placee dans le meme batch puis remontee au-dessus des autres.
+        let panel_slot = computed.panel.as_ref().and_then(|p| p.group.slots.get(p.group.active).copied());
+        let mut raise = None;
+        for b in &computed.bands {
+            for (_, slots) in &b.groups {
+                for sid in slots {
+                    let Some(h) = self.slots.get(sid).and_then(|s| s.hwnd) else { continue };
+                    if !self.ops.is_alive(h) {
+                        continue;
+                    }
+                    if Some(*sid) == panel_slot
+                        && let Some(p) = &computed.panel
+                    {
+                        batch.push((h, offset(p.group.content, self.client_screen)));
+                        if self.hidden_by_us(h) {
+                            show.push(h);
+                        }
+                        raise = Some(h);
+                    } else if !closing && !self.hidden_by_us(h) {
+                        hide.push(h);
+                    }
+                }
+            }
+        }
         self.hide_journaled(&hide);
         // Minimisee/maximisee via sa propre barre de titre : restauree avant placement.
         for &(h, _) in &batch {
@@ -229,6 +262,9 @@ impl<O: WindowOps> Controller<O> {
         }
         if !show.is_empty() {
             self.save_journal();
+        }
+        if let Some(h) = raise {
+            self.ops.raise(h);
         }
     }
 
@@ -343,6 +379,8 @@ impl<O: WindowOps> Controller<O> {
             DragState::Idle => {}
             DragState::Foreign { .. } => {
                 if let Some(target) = self.hit_at(cursor) {
+                    // Le panneau ouvert se referme avant toute prise de possession.
+                    self.close_panel();
                     self.dock_foreign(h, target);
                 }
             }
@@ -441,6 +479,58 @@ impl<O: WindowOps> Controller<O> {
         let client = self.client_rect();
         self.layout.drag_splitter(id, pos_px, client, &metrics(self.scale));
         self.relayout();
+    }
+
+    // ---- auto-hide -------------------------------------------------------
+
+    /// Groupe de l'arbre -> replie en bande ; groupe auto-hide (panneau ouvert ou non) -> reepingle.
+    pub fn on_pin_clicked(&mut self, group: GroupId) {
+        let in_tree = self.computed().groups.iter().any(|g| g.id == group);
+        if in_tree {
+            let client = self.client_rect();
+            self.layout.unpin(group, client, &metrics(self.scale));
+        } else {
+            self.layout.pin(group);
+        }
+        self.relayout();
+    }
+
+    /// Ouvre le panneau sur ce slot (ou bascule vers lui) ; deja ouvert = reste ouvert.
+    pub fn on_band_tab(&mut self, slot: SlotId) {
+        if self.layout.open_panel(slot) {
+            self.relayout();
+        }
+    }
+
+    pub fn close_panel(&mut self) {
+        if self.layout.open_panel_slot().is_none() {
+            return;
+        }
+        self.layout.close_panel();
+        self.relayout();
+    }
+
+    /// Comportement VS : toute autre fenetre au premier plan ferme le panneau.
+    /// Ignore pendant la fermeture et pendant un glisser.
+    pub fn on_foreground(&mut self, h: Hwnd) {
+        if self.closing.is_some() || self.drag != DragState::Idle {
+            return;
+        }
+        if self.layout.open_panel_slot().is_some() && self.panel_window() != Some(h) {
+            self.close_panel();
+        }
+    }
+
+    /// `pos_px` en coordonnees client (position de la poignee du panneau).
+    pub fn on_panel_resize(&mut self, pos_px: i32) {
+        let client = self.client_rect();
+        self.layout.set_panel_extent(pos_px, client, &metrics(self.scale));
+        self.relayout();
+    }
+
+    /// Fenetre active du panneau ouvert.
+    pub fn panel_window(&self) -> Option<Hwnd> {
+        self.layout.open_panel_slot().and_then(|s| self.slots.get(&s)).and_then(|s| s.hwnd)
     }
 
     /// Idempotent : stocke seulement.
@@ -1044,6 +1134,251 @@ mod tests {
         c.ops.set_minmax(11, true);
         c.on_minmax(11);
         assert!(c.ops.minmax(11));
+    }
+
+    // ---- auto-hide -------------------------------------------------------
+
+    const SCREEN: Rect = Rect::new(50, 40, 1000, 800);
+
+    /// Cadre decale a l'ecran ; 10 a gauche (g1), 11 au bord droit (g2).
+    fn two_groups() -> (Controller<FakeOps>, u32) {
+        let mut c = ctl();
+        c.on_frame_changed(SCREEN, 1.0, false);
+        drop_on(&mut c, 10, DropTarget::Root);
+        drop_on(&mut c, 11, DropTarget::FrameEdge(Side::Right));
+        let g1 = group_of_hwnd(&c, 10);
+        assert_ne!(g1, group_of_hwnd(&c, 11));
+        (c, g1)
+    }
+
+    /// two_groups + g1 replie + panneau ouvert sur 10.
+    fn panel_open() -> (Controller<FakeOps>, u32) {
+        let (mut c, g1) = two_groups();
+        c.on_pin_clicked(g1);
+        let s10 = c.by_hwnd[&10];
+        c.on_band_tab(s10);
+        assert_eq!(c.panel_window(), Some(10));
+        (c, g1)
+    }
+
+    fn panel_content_screen(c: &Controller<FakeOps>) -> Rect {
+        offset(c.computed().panel.expect("panneau ouvert").group.content, c.client_screen)
+    }
+
+    #[test]
+    fn unpin_hides_group_windows() {
+        let (mut c, g1) = two_groups();
+        c.ops.log.clear();
+        c.on_pin_clicked(g1);
+        let s10 = c.by_hwnd[&10];
+        assert!(c.layout.is_autohidden(s10));
+        assert_eq!(c.computed().bands.len(), 1);
+        assert!(!c.ops.visible(10));
+        assert!(c.journal.entries[&10].hidden_by_us);
+        assert_eq!(place_entries(&c), vec!["place:[11]".to_string()]);
+        assert!(c.ops.visible(11));
+        let g2 = c.computed().groups.into_iter().find(|g| g.slots == vec![c.by_hwnd[&11]]).unwrap();
+        assert_eq!(c.ops.rect(11), Some(offset(g2.content, SCREEN)));
+        assert_eq!(c.panel_window(), None);
+        assert!(!c.ops.log.iter().any(|l| l.starts_with("raise:")));
+    }
+
+    #[test]
+    fn band_tab_opens_panel_and_raises() {
+        let (mut c, g1) = two_groups();
+        c.on_pin_clicked(g1);
+        c.ops.log.clear();
+        let s10 = c.by_hwnd[&10];
+        c.on_band_tab(s10);
+        assert_eq!(c.panel_window(), Some(10));
+        assert!(c.ops.visible(10));
+        assert!(!c.journal.entries[&10].hidden_by_us);
+        assert_eq!(c.ops.rect(10), Some(panel_content_screen(&c)));
+        let places = place_entries(&c);
+        assert_eq!(places.len(), 1, "un seul batch : {places:?}");
+        assert!(places[0].contains("10") && places[0].contains("11"), "{places:?}");
+        let last_place = c.ops.log.iter().rposition(|l| l.starts_with("place:")).unwrap();
+        let raise = c.ops.log.iter().position(|l| l == "raise:10").expect("raise:10");
+        assert!(raise > last_place);
+        // Deuxieme clic sur le meme onglet : le panneau reste ouvert (pas de bascule).
+        c.on_band_tab(s10);
+        assert_eq!(c.panel_window(), Some(10));
+        assert!(c.ops.visible(10));
+    }
+
+    #[test]
+    fn panel_window_restores_minmax_before_place() {
+        let (mut c, g1) = two_groups();
+        c.on_pin_clicked(g1);
+        c.ops.set_minmax(10, true);
+        c.ops.log.clear();
+        c.on_band_tab(c.by_hwnd[&10]);
+        assert!(!c.ops.minmax(10));
+        let restore = c.ops.log.iter().position(|l| l == "restore_if_minmax:10").unwrap();
+        let place = c.ops.log.iter().position(|l| l.starts_with("place:")).unwrap();
+        assert!(restore < place);
+    }
+
+    #[test]
+    fn foreground_elsewhere_closes_panel() {
+        let (mut c, _) = panel_open();
+        c.on_foreground(10);
+        assert_eq!(c.panel_window(), Some(10), "sa propre fenetre garde le panneau ouvert");
+        assert!(c.ops.visible(10));
+        c.on_foreground(11);
+        assert_eq!(c.panel_window(), None);
+        assert!(c.computed().panel.is_none());
+        assert!(!c.ops.visible(10));
+        assert!(c.journal.entries[&10].hidden_by_us);
+        assert!(c.ops.visible(11));
+    }
+
+    #[test]
+    fn foreground_ignored_while_dragging_or_closing() {
+        let (mut c, _) = panel_open();
+        c.on_drag_start(12, true, WR);
+        c.on_foreground(12);
+        assert_eq!(c.panel_window(), Some(10));
+        c.on_drag_end(12, Point { x: 5, y: 5 }, WR);
+        c.begin_shutdown(Instant::now());
+        c.on_foreground(11);
+        assert!(c.ops.visible(10));
+    }
+
+    #[test]
+    fn pin_from_panel_redocks() {
+        let (mut c, g1) = panel_open();
+        c.on_pin_clicked(g1);
+        let s10 = c.by_hwnd[&10];
+        assert!(c.computed().bands.is_empty());
+        assert!(c.computed().panel.is_none());
+        assert_eq!(c.panel_window(), None);
+        assert!(!c.layout.is_autohidden(s10));
+        assert_eq!(c.layout.group_of(s10), Some(g1));
+        assert!(c.ops.visible(10) && c.ops.visible(11));
+        assert!(!c.journal.entries[&10].hidden_by_us);
+        let g = c.computed().groups.into_iter().find(|g| g.id == g1).unwrap();
+        assert_eq!(c.ops.rect(10), Some(offset(g.content, SCREEN)));
+    }
+
+    #[test]
+    fn pin_from_band_without_panel_redocks() {
+        let (mut c, g1) = two_groups();
+        c.on_pin_clicked(g1);
+        assert!(!c.ops.visible(10));
+        c.on_pin_clicked(g1);
+        assert!(c.computed().bands.is_empty());
+        assert!(c.ops.visible(10));
+        assert!(!c.journal.entries[&10].hidden_by_us);
+    }
+
+    #[test]
+    fn shutdown_unhides_and_closes_collapsed_windows() {
+        let (mut c, g1) = two_groups();
+        c.on_pin_clicked(g1);
+        assert!(!c.ops.visible(10));
+        let t0 = Instant::now();
+        c.begin_shutdown(t0);
+        // Fenetre repliee : comptee comme dockee, reaffichee et fermee.
+        assert!(c.ops.visible(10));
+        assert!(!c.journal.entries[&10].hidden_by_us);
+        assert!(c.ops.closed(10) && c.ops.closed(11));
+        // Pendant la grace, un relayout ne la recache pas.
+        c.on_frame_changed(Rect::new(60, 60, 1000, 800), 1.0, false);
+        assert!(c.ops.visible(10));
+        // 11 se ferme, 10 refuse : liberee au bout de 10 s.
+        c.ops.kill(11);
+        c.on_destroyed(11);
+        assert!(!c.shutdown_tick(t0 + Duration::from_secs(9)));
+        assert!(c.shutdown_tick(t0 + Duration::from_secs(10)));
+        assert_eq!(c.ops.owner(10), None);
+        assert!(c.ops.visible(10));
+        assert!(c.journal.entries.is_empty());
+    }
+
+    #[test]
+    fn docking_while_panel_open_closes_panel() {
+        let (mut c, _) = panel_open();
+        c.ops.log.clear();
+        drop_on(&mut c, 12, DropTarget::FrameEdge(Side::Bottom));
+        assert_eq!(c.ops.owner(12), Some(FRAME));
+        assert!(c.slot_of(12).is_some());
+        assert_eq!(c.panel_window(), None);
+        assert!(c.computed().panel.is_none());
+        assert!(!c.ops.visible(10));
+        assert!(c.journal.entries[&10].hidden_by_us);
+        // Le panneau est ferme (10 cachee) avant la prise de possession de 12.
+        let hide = c.ops.log.iter().position(|l| l == "set_visible:10:false").unwrap();
+        let own = c.ops.log.iter().position(|l| l == "set_owner:12").unwrap();
+        assert!(hide < own);
+        assert!(!c.ops.log.iter().skip(own).any(|l| l == "raise:10"));
+    }
+
+    #[test]
+    fn panel_resize_updates_extent() {
+        let (mut c, _) = panel_open();
+        let panel = c.computed().panel.unwrap();
+        let inner = c.computed().inner;
+        let before = panel.group.content;
+        // 300 px d'epaisseur depuis le bord du panneau.
+        let pos = match panel.side {
+            Side::Left => inner.x + 300,
+            Side::Right => inner.x + inner.w - 300,
+            Side::Top => inner.y + 300,
+            Side::Bottom => inner.y + inner.h - 300,
+        };
+        c.ops.log.clear();
+        c.on_panel_resize(pos);
+        let after = c.computed().panel.unwrap().group.content;
+        let thickness = match panel.side {
+            Side::Left | Side::Right => after.w,
+            Side::Top | Side::Bottom => after.h + c.computed().panel.unwrap().group.strip.h,
+        };
+        assert_eq!(thickness, 300);
+        assert_ne!(after, before);
+        assert_eq!(c.ops.rect(10), Some(offset(after, SCREEN)));
+        assert!(c.ops.log.iter().any(|l| l == "raise:10"));
+        assert_eq!(c.panel_window(), Some(10));
+    }
+
+    #[test]
+    fn tab_click_in_panel_switches_active_window() {
+        let (mut c, g1) = two_groups();
+        // 12 rejoint le groupe de 10 avant le repli.
+        drop_on(&mut c, 12, DropTarget::Group { group: g1, side: None });
+        c.on_pin_clicked(g1);
+        c.on_band_tab(c.by_hwnd[&10]);
+        assert_eq!(c.panel_window(), Some(10));
+        assert!(!c.ops.visible(12));
+        c.on_tab_clicked(c.by_hwnd[&12]);
+        assert_eq!(c.panel_window(), Some(12));
+        assert!(c.ops.visible(12) && !c.ops.visible(10));
+        assert_eq!(c.ops.rect(12), Some(panel_content_screen(&c)));
+    }
+
+    #[test]
+    fn drag_collapsed_window_out_undocks() {
+        let (mut c, _) = panel_open();
+        let origin = panel_content_screen(&c);
+        c.on_drag_start(10, true, origin);
+        assert!(matches!(c.drag, DragState::Docked { hwnd: 10, origin: o, .. } if o == origin));
+        let moved = Rect::new(origin.x + 200, origin.y + 100, origin.w, origin.h);
+        c.on_drag_end(10, Point { x: 5, y: 5 }, moved);
+        assert!(c.slot_of(10).is_none());
+        assert!(c.computed().bands.is_empty());
+        assert_eq!(c.panel_window(), None);
+        assert_eq!(c.ops.owner(10), None);
+        assert!(c.ops.visible(10));
+    }
+
+    #[test]
+    fn drag_collapsed_band_window_uses_band_origin() {
+        let (mut c, g1) = two_groups();
+        c.on_pin_clicked(g1);
+        let band = offset(c.computed().bands[0].rect, SCREEN);
+        c.on_drag_start(10, true, WR);
+        assert!(matches!(c.drag, DragState::Docked { hwnd: 10, origin: o, .. } if o == band));
+        c.cancel_drag();
     }
 
     #[test]
