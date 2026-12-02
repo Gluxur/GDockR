@@ -437,6 +437,7 @@ impl<O: WindowOps> Controller<O> {
         }
         self.drag_start = window_rect;
         self.resizing = false;
+        self.resize_edges = [false; 4];
         if let Some(&slot) = self.by_hwnd.get(&h) {
             let origin = self.slot_rect(slot).unwrap_or(window_rect);
             self.drag = DragState::Docked { hwnd: h, slot, origin };
