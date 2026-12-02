@@ -58,7 +58,8 @@ fn ev_hwnd(e: &TrackEvent) -> Hwnd {
         | TrackEvent::Moved(h)
         | TrackEvent::Destroyed(h)
         | TrackEvent::TitleChanged(h)
-        | TrackEvent::Minimized(h) => h,
+        | TrackEvent::Minimized(h)
+        | TrackEvent::Foreground(h) => h,
     }
 }
 

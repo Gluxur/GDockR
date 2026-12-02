@@ -1,5 +1,6 @@
 //! The frame window: owns the `Controller`, dispatches tracker events, draws the tab
-//! strips (see `render.rs`), drives the overlay and the tray icon.
+//! strips and auto-hide bands (see `render.rs`), drives the overlay, the tray icon and
+//! the open panel's chrome (see `panel.rs`).
 //!
 //! Re-entrancy: Win32 calls made while handling a message (cross-thread `ShowWindow`,
 //! `DeferWindowPos`, `SetWindowPos`, `ReleaseCapture`...) can synchronously re-enter
@@ -8,33 +9,42 @@
 //! On re-entry the borrow fails and the message is either deferred (re-posted / a
 //! `WM_RESYNC` is posted) or left to `DefWindowProcW`. `DefWindowProcW` and every
 //! modal loop (frame move/size loop, tray menu) run AFTER the borrow is dropped, so
-//! messages dispatched by those loops are handled normally.
+//! messages dispatched by those loops are handled normally. The panel popups route
+//! their messages to this same state (`panel.rs`), with the same rule.
+
+#[path = "panel.rs"]
+mod panel;
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, VK_LBUTTON};
+use windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 use super::attrs::{read_attrs, window_title};
 use super::ops_win32::{Win32Ops, frame_bounds, window_rect};
 use super::overlay::Overlay;
-use super::render::{GroupView, Renderer, Scene, TabView};
+use super::render::{Renderer, TabIcon};
+use panel::PanelChrome;
 use super::tracker::{self, TrackEvent, Tracker, WM_TRACK};
 use super::tray::{self, Tray, WM_TRAY};
 use super::{hwnd as to_hwnd, raw};
 use crate::candidate::is_dock_candidate;
 use crate::config::{DRAG_DETECT, DragDetect, HIDE_MODE};
 use crate::controller::Controller;
-use crate::framehit::{FrameHit, frame_hit, tab_rects};
+use crate::framehit::{FrameHit, PanelHit, frame_hit, panel_hit};
 use crate::geom::{Point, Rect};
-use crate::layout::{Orientation, SlotId, SplitterId};
+use crate::layout::{Computed, GroupId, Orientation, Side, SlotId, SplitterId};
 use crate::ops::Hwnd;
 use crate::safety::journal_path;
 
@@ -43,12 +53,18 @@ pub const TITLE: PCWSTR = w!("DockEveryThing");
 
 const TIMER_DRAG: usize = 1;
 const TIMER_SHUTDOWN: usize = 2;
+/// Band tab hover (`panel.rs`): armed only while the cursor rests on a band tab.
+const TIMER_HOVER: usize = 3;
+/// One-shot: deferred `on_minmax` restore due (armed only while one is pending).
+const TIMER_MINMAX: usize = 4;
 const DRAG_TICK_MS: u32 = 16;
 const SHUTDOWN_TICK_MS: u32 = 100;
 /// Deferred frame sync + repaint (posted when a sync was skipped by re-entrancy).
 const WM_RESYNC: u32 = WM_APP + 3;
 /// Deferred capture check (a `WM_CAPTURECHANGED` arrived re-entrantly and was skipped).
 const WM_CHECK_CAPTURE: u32 = WM_APP + 4;
+/// `WM_MOUSELEAVE` (winuser.h; lives in the `UI_Controls` feature of the windows crate).
+const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Tab drag starts beyond this distance (DIP) and only once the cursor leaves the strip.
 const TAB_DRAG_THRESHOLD: f32 = 6.0;
 
@@ -60,10 +76,17 @@ thread_local! {
 enum Mouse {
     Idle,
     ClosePress(SlotId),
-    TabPress { slot: SlotId, start: Point },
+    /// Pin pressed (group strip or panel header): acts on button-up over the same pin,
+    /// so the release never lands on the window that moves under the cursor.
+    PinPress(GroupId),
+    /// Tab pressed in a strip, a band or the panel header; the drag starts beyond the
+    /// threshold once the cursor leaves `area` (client coordinates).
+    TabPress { slot: SlotId, start: Point, area: Rect },
     /// Docked window dragged out of its strip; `grab` = cursor offset in its visible rect.
     TabDrag { hwnd: Hwnd, grab: Point },
     Splitter { id: SplitterId, horizontal: bool, grab: i32 },
+    /// Open panel's grip (popup) dragged; `extent` = grip thickness.
+    PanelGrip { side: Side, grab: i32, extent: i32 },
 }
 
 enum After {
@@ -79,11 +102,18 @@ struct AppState {
     overlay: Option<Overlay>,
     tray: Tray,
     renderer: Option<Renderer>,
+    chrome: Option<PanelChrome>,
+    /// Band tab under the cursor while the hover timer runs.
+    hover: Option<SlotId>,
+    /// Application icon per slot, fetched once per docked window (`icon.rs`); the key
+    /// window is the one it was fetched for (`None` result cached too: no retry).
+    icons: HashMap<SlotId, (Hwnd, Option<TabIcon>)>,
     _tracker: Tracker,
     our_pid: u32,
     mouse: Mouse,
     drag_timer: bool,
     shutdown_timer: bool,
+    minmax_timer: bool,
     /// Last (client in screen coords, scale, minimized) given to the controller.
     frame: (Rect, f32, bool),
     panic_test: bool,
@@ -185,12 +215,33 @@ impl AppState {
 
     fn refresh_title(&mut self, h: Hwnd) -> bool {
         let Some(slot) = self.ctl.slot_of(h) else { return false };
+        // Non-blocking read (no message sent to the window, see `window_title`).
         let title = window_title(h);
         if self.ctl.slot(slot).is_some_and(|s| s.title == title) {
             return false;
         }
         self.ctl.on_set_title(h, title);
         true
+    }
+
+    /// One-shot timer at the controller's next deferred min/max restore; none at rest.
+    fn arm_minmax_timer(&mut self) {
+        match self.ctl.next_minmax_deadline() {
+            Some(d) => {
+                let ms = d.saturating_duration_since(Instant::now()).as_millis().clamp(1, 1000) as u32;
+                unsafe {
+                    SetTimer(Some(self.hwnd), TIMER_MINMAX, ms, None);
+                }
+                self.minmax_timer = true;
+            }
+            None if self.minmax_timer => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_MINMAX);
+                }
+                self.minmax_timer = false;
+            }
+            None => {}
+        }
     }
 
     /// Ends the drag of `h` at the current cursor; post-dock title / post-undock focus.
@@ -238,16 +289,19 @@ impl AppState {
             TrackEvent::Moved(h) => {
                 if self.ctl.dragged() == Some(h) {
                     // Current visible rect: lets the controller tell a resize from a move.
-                    self.ctl.on_drag_move(cursor_pos(), frame_bounds(h));
+                    // A docked window resized by its own edge resizes its box live.
+                    if self.ctl.on_drag_move(cursor_pos(), frame_bounds(h)) {
+                        invalidate(self.hwnd);
+                    }
                     self.refresh_overlay();
                 } else if self.ctl.slot_of(h).is_some() && unsafe { IsZoomed(to_hwnd(h)).as_bool() } {
                     // Docked window maximized by its own caption (no WinEvent for that).
-                    self.ctl.on_minmax(h);
+                    self.ctl.on_minmax(h, Instant::now());
                 }
             }
             TrackEvent::Minimized(h) => {
                 if self.ctl.slot_of(h).is_some() {
-                    self.ctl.on_minmax(h);
+                    self.ctl.on_minmax(h, Instant::now());
                     invalidate(self.hwnd);
                 }
             }
@@ -274,6 +328,9 @@ impl AppState {
                     invalidate(self.hwnd);
                 }
             }
+            // Our own windows never come here (WINEVENT_SKIPOWNPROCESS): frame clicks
+            // close the panel in `mouse_down`, popup clicks never activate.
+            TrackEvent::Foreground(h) => self.ctl.on_foreground(h),
         }
     }
 
@@ -290,28 +347,48 @@ impl AppState {
             self.finish_drag(h);
             return;
         }
-        self.ctl.on_drag_move(cursor_pos(), frame_bounds(h));
+        if self.ctl.on_drag_move(cursor_pos(), frame_bounds(h)) {
+            invalidate(self.hwnd);
+        }
         self.refresh_overlay();
     }
 
     // ---- mouse (tab strips, splitters) ------------------------------------
 
+    /// A tab drag left over (lost button-up / capture) must be ended, not overwritten.
+    fn end_stale_drag(&mut self) {
+        if let Mouse::TabDrag { hwnd, .. } = std::mem::replace(&mut self.mouse, Mouse::Idle) {
+            self.finish_drag(hwnd);
+        }
+    }
+
     fn mouse_down(&mut self, p: Point) {
         if self.ctl.is_closing() {
             return;
         }
-        // A tab drag left over (lost button-up / capture) must be ended, not overwritten.
-        if let Mouse::TabDrag { hwnd, .. } = std::mem::replace(&mut self.mouse, Mouse::Idle) {
-            self.finish_drag(hwnd);
-        }
+        self.end_stale_drag();
+        self.cancel_hover();
         let computed = self.ctl.computed();
-        self.mouse = match frame_hit(&computed, p, self.scale()) {
+        let hit = frame_hit(&computed, p, self.scale());
+        // Any click in the frame but on a band tab closes the open panel (the tracker
+        // skips our process: no Foreground event for the frame).
+        if !matches!(hit, FrameHit::BandTab(_)) {
+            self.ctl.close_panel();
+        }
+        invalidate(self.hwnd);
+        self.mouse = match hit {
             FrameHit::TabClose(s) => Mouse::ClosePress(s),
             FrameHit::Tab(s) => {
                 self.ctl.on_tab_clicked(s);
-                invalidate(self.hwnd);
-                Mouse::TabPress { slot: s, start: p }
+                let area = computed.groups.iter().find(|g| g.slots.contains(&s)).map_or(Rect::default(), |g| g.strip);
+                Mouse::TabPress { slot: s, start: p, area }
             }
+            FrameHit::BandTab(s) => {
+                self.ctl.on_band_tab(s);
+                let area = self.band_tab_rect(&computed, s).unwrap_or_default();
+                Mouse::TabPress { slot: s, start: p, area }
+            }
+            FrameHit::Pin(g) => Mouse::PinPress(g),
             FrameHit::Splitter(id) => {
                 let Some(g) = computed.splitters.iter().find(|s| s.id == id) else { return };
                 let horizontal = g.orientation == Orientation::Horizontal;
@@ -327,14 +404,16 @@ impl AppState {
 
     fn mouse_move(&mut self, p: Point) {
         match &self.mouse {
-            Mouse::TabPress { slot, start } => {
+            Mouse::TabPress { slot, start, area } => {
                 let (slot, start) = (*slot, *start);
                 let moved = (p.x - start.x).abs().max((p.y - start.y).abs()) > self.px(TAB_DRAG_THRESHOLD);
-                let computed = self.ctl.computed();
-                let in_strip = computed.groups.iter().any(|g| g.slots.contains(&slot) && g.strip.contains(p));
-                if moved && !in_strip {
+                if moved && !area.contains(p) {
                     self.begin_tab_drag(slot);
                 }
+            }
+            Mouse::PanelGrip { side, grab, extent } => {
+                let (side, grab, extent) = (*side, *grab, *extent);
+                self.grip_move(side, grab, extent, p);
             }
             Mouse::TabDrag { hwnd, grab } => {
                 let (h, grab) = (*hwnd, *grab);
@@ -349,7 +428,8 @@ impl AppState {
                 self.ctl.on_splitter_drag(&id, pos);
                 invalidate(self.hwnd);
             }
-            Mouse::Idle | Mouse::ClosePress(_) => {}
+            Mouse::Idle => self.hover_move(p),
+            Mouse::ClosePress(_) | Mouse::PinPress(_) => {}
         }
     }
 
@@ -371,8 +451,14 @@ impl AppState {
     fn mouse_up(&mut self, p: Point) {
         let mouse = std::mem::replace(&mut self.mouse, Mouse::Idle);
         match mouse {
+            Mouse::PinPress(g) => {
+                if self.released_on(p, FrameHit::Pin(g), PanelHit::Pin(g)) {
+                    self.ctl.on_pin_clicked(g);
+                    invalidate(self.hwnd);
+                }
+            }
             Mouse::ClosePress(s) => {
-                if frame_hit(&self.ctl.computed(), p, self.scale()) == FrameHit::TabClose(s) {
+                if self.released_on(p, FrameHit::TabClose(s), PanelHit::TabClose(s)) {
                     self.ctl.on_slot_close(s);
                     invalidate(self.hwnd);
                 }
@@ -385,13 +471,26 @@ impl AppState {
         }
     }
 
+    /// Button released over the pressed element: a group strip one, or the panel header
+    /// one (the press moved the capture to the frame; same client coordinates).
+    fn released_on(&self, p: Point, frame: FrameHit, panel: PanelHit) -> bool {
+        let c = self.ctl.computed();
+        c.panel.as_ref().is_some_and(|pg| panel_hit(pg, p, self.scale()) == panel) || frame_hit(&c, p, self.scale()) == frame
+    }
+
     /// Capture taken away (Alt-Tab, focus steal...): every mouse state is reset; a tab
     /// drag is ended where the cursor is. (Our own `ReleaseCapture` sets `Idle` first.)
     fn capture_lost(&mut self) {
         match std::mem::replace(&mut self.mouse, Mouse::Idle) {
             Mouse::TabDrag { hwnd, .. } => self.finish_drag(hwnd),
             Mouse::Idle => {}
-            Mouse::ClosePress(_) | Mouse::TabPress { .. } | Mouse::Splitter { .. } => invalidate(self.hwnd),
+            Mouse::ClosePress(_)
+            | Mouse::PinPress(_)
+            | Mouse::TabPress { .. }
+            | Mouse::Splitter { .. }
+            | Mouse::PanelGrip { .. } => {
+                invalidate(self.hwnd)
+            }
         }
     }
 
@@ -411,38 +510,38 @@ impl AppState {
 
     // ---- painting ----------------------------------------------------------
 
-    fn scene(&self) -> Scene {
-        let computed = self.ctl.computed();
-        let scale = self.scale();
-        let groups = computed
+    /// Fetches the icon of every newly docked window; forgets removed slots. A slot whose
+    /// window is gone keeps its icon (greyed tab).
+    pub(super) fn sync_icons(&mut self, c: &Computed) {
+        let slots: HashSet<SlotId> = c
             .groups
             .iter()
-            .map(|g| GroupView {
-                strip: g.strip,
-                tabs: tab_rects(g, scale)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (id, rect, close))| {
-                        let slot = self.ctl.slot(id);
-                        TabView {
-                            rect,
-                            close,
-                            title: slot.map(|s| s.title.clone()).unwrap_or_default(),
-                            active: i == g.active,
-                            empty: slot.is_none_or(|s| s.hwnd.is_none()),
-                        }
-                    })
-                    .collect(),
-            })
+            .flat_map(|g| g.slots.iter())
+            .chain(c.bands.iter().flat_map(|b| b.groups.iter().flat_map(|(_, s)| s.iter())))
+            .chain(c.panel.iter().flat_map(|p| p.group.slots.iter()))
+            .copied()
             .collect();
-        Scene { groups, splitters: computed.splitters.iter().map(|s| s.rect).collect() }
+        self.icons.retain(|s, _| slots.contains(s));
+        let large = self.scale() > 1.0;
+        for s in slots {
+            let Some(h) = self.ctl.slot(s).and_then(|x| x.hwnd) else { continue };
+            if self.icons.get(&s).is_none_or(|(w, _)| *w != h) {
+                self.icons.insert(s, (h, super::icon::fetch(h, large)));
+            }
+        }
+    }
+
+    pub(super) fn icon(&self, s: SlotId) -> Option<TabIcon> {
+        self.icons.get(&s).and_then(|(_, i)| i.clone())
     }
 
     fn paint(&mut self) {
         unsafe {
             let mut ps = PAINTSTRUCT::default();
             BeginPaint(self.hwnd, &mut ps);
-            let scene = self.scene();
+            let computed = self.ctl.computed();
+            self.sync_icons(&computed);
+            let scene = self.scene(&computed);
             let scale = self.scale();
             if let Some(r) = &mut self.renderer {
                 r.render(self.hwnd, &scene, scale);
@@ -471,6 +570,7 @@ impl AppState {
         if let Mouse::TabDrag { hwnd, .. } = std::mem::replace(&mut self.mouse, Mouse::Idle) {
             self.finish_drag(hwnd);
         }
+        self.cancel_hover();
         self.restore_if_iconic();
         self.ctl.begin_shutdown(Instant::now());
         self.set_drag_timer(false);
@@ -502,6 +602,30 @@ impl AppState {
     }
 
     fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<LRESULT>, After) {
+        let out = self.dispatch(msg, wp, lp);
+        // Messages that may relayout (or re-raise the panel window): the panel chrome
+        // follows. Cheap no-op when nothing changed.
+        if matches!(
+            msg,
+            WM_TRACK
+                | WM_RESYNC
+                | WM_WINDOWPOSCHANGED
+                | WM_SIZE
+                | WM_LBUTTONDOWN
+                | WM_LBUTTONUP
+                | WM_MOUSEMOVE
+                | WM_CAPTURECHANGED
+                | WM_CHECK_CAPTURE
+                | WM_TIMER
+                | WM_COMMAND
+                | WM_NCLBUTTONDOWN
+        ) {
+            self.sync_chrome();
+        }
+        out
+    }
+
+    fn dispatch(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<LRESULT>, After) {
         let done = Some(LRESULT(0));
         match msg {
             WM_TRACK => {
@@ -510,6 +634,7 @@ impl AppState {
                 for ev in events {
                     self.on_track(ev);
                 }
+                self.arm_minmax_timer();
             }
             WM_RESYNC => self.sync_frame(true),
             // Let DefWindowProc also emit WM_SIZE / WM_MOVE.
@@ -529,6 +654,13 @@ impl AppState {
             WM_LBUTTONDOWN => self.mouse_down(lparam_point(lp)),
             WM_MOUSEMOVE => self.mouse_move(lparam_point(lp)),
             WM_LBUTTONUP => self.mouse_up(lparam_point(lp)),
+            WM_MOUSELEAVE => self.cancel_hover(),
+            WM_NCLBUTTONDOWN => {
+                // Caption / borders: also "elsewhere in the frame".
+                self.cancel_hover();
+                self.ctl.close_panel();
+                return (None, After::None);
+            }
             WM_CAPTURECHANGED => {
                 // lParam = window gaining the capture (ourselves: nothing lost).
                 if lp.0 != self.hwnd.0 as isize {
@@ -548,6 +680,12 @@ impl AppState {
             }
             WM_TIMER => match wp.0 {
                 TIMER_DRAG => self.drag_tick(),
+                TIMER_HOVER => self.hover_tick(),
+                TIMER_MINMAX => {
+                    self.ctl.minmax_tick(Instant::now());
+                    invalidate(self.hwnd);
+                    self.arm_minmax_timer();
+                }
                 TIMER_SHUTDOWN if self.ctl.shutdown_tick(Instant::now()) => {
                     unsafe {
                         let _ = KillTimer(Some(self.hwnd), TIMER_SHUTDOWN);
@@ -574,10 +712,14 @@ impl AppState {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), TIMER_DRAG);
                     let _ = KillTimer(Some(self.hwnd), TIMER_SHUTDOWN);
+                    let _ = KillTimer(Some(self.hwnd), TIMER_HOVER);
+                    let _ = KillTimer(Some(self.hwnd), TIMER_MINMAX);
                     PostQuitMessage(0);
                 }
                 self.drag_timer = false;
                 self.shutdown_timer = false;
+                self.hover = None;
+                self.minmax_timer = false;
                 self.tray.remove();
                 if let Some(o) = &mut self.overlay {
                     o.hide();
@@ -591,12 +733,18 @@ impl AppState {
 }
 
 /// Moves `h` so that its VISIBLE (DWM) top-left lands on `tl` (screen), size unchanged.
+/// Synchronous (an async move could land after the controller's synchronous placement
+/// at drop time), except for a hung window, which must never block us.
 fn move_visible_to(h: Hwnd, tl: Point) {
     let (Some(wr), Some(fb)) = (window_rect(h), frame_bounds(h)) else { return };
     let (x, y) = (wr.x + tl.x - fb.x, wr.y + tl.y - fb.y);
     unsafe {
-        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-        let _ = SetWindowPos(to_hwnd(h), None, x, y, 0, 0, flags);
+        let w = to_hwnd(h);
+        let mut flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        if IsHungAppWindow(w).as_bool() {
+            flags |= SWP_ASYNCWINDOWPOS;
+        }
+        let _ = SetWindowPos(w, None, x, y, 0, 0, flags);
     }
 }
 
@@ -674,6 +822,15 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 /// Returns the process exit code.
 pub fn run(panic_test: bool) -> i32 {
     unsafe {
+        // WIC (tab icons) and the shell need COM on this (UI) thread.
+        // Failure (e.g. RPC_E_CHANGED_MODE) only costs the tab icons: logged, not fatal.
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if hr.is_err() {
+            let msg = format!("DockEveryThing: CoInitializeEx failed ({:#010x}): no tab icons
+ ", hr.0);
+            let wide: Vec<u16> = msg.encode_utf16().collect();
+            OutputDebugStringW(PCWSTR(wide.as_ptr()));
+        }
         let Ok(module) = GetModuleHandleW(None) else { return 1 };
         let inst: HINSTANCE = module.into();
         let wc = WNDCLASSEXW {
@@ -721,11 +878,15 @@ pub fn run(panic_test: bool) -> i32 {
             overlay: Overlay::create(),
             tray: Tray::new(hwnd),
             renderer: Renderer::new().ok(),
+            chrome: PanelChrome::create(hwnd),
+            hover: None,
+            icons: HashMap::new(),
             _tracker: tracker::start_tracker(hwnd),
             our_pid: GetCurrentProcessId(),
             mouse: Mouse::Idle,
             drag_timer: false,
             shutdown_timer: false,
+            minmax_timer: false,
             frame: (Rect::default(), 1.0, false),
             panic_test,
             taskbar_created: tray::taskbar_created_msg(),

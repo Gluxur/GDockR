@@ -4,6 +4,7 @@
 
 pub mod attrs;
 pub mod frame;
+pub mod icon;
 pub mod ops_win32;
 pub mod overlay;
 pub mod render;

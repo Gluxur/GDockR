@@ -35,6 +35,8 @@ pub trait WindowOps {
     fn post_close(&mut self, h: Hwnd);
     /// OwnerMode::Manual uniquement.
     fn set_tool_window(&mut self, h: Hwnd, on: bool);
+    /// Au-dessus des autres fenetres, sans activation (panneau auto-hide ouvert).
+    fn raise(&mut self, h: Hwnd);
 }
 
 /// Étend le rectangle visuel par les bordures invisibles (window_rect vs frame_bounds).
@@ -194,6 +196,9 @@ mod fake {
             self.probe(h);
             self.log.push(format!("set_tool_window:{h}:{on}"));
             if let Some(w) = self.wins.get_mut(&h) { w.tool = on; }
+        }
+        fn raise(&mut self, h: Hwnd) {
+            self.log.push(format!("raise:{h}"));
         }
     }
 }

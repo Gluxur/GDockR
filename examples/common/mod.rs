@@ -345,6 +345,37 @@ pub fn drag(from: POINT, dx: i32, dy: i32, steps: i32, step_ms: u64) {
     }
 }
 
+/// Moves the cursor (real input: the window under it gets WM_MOUSEMOVE), no button.
+pub fn hover(p: POINT) {
+    send(abs_input(p.x, p.y, MOUSE_EVENT_FLAGS(0)));
+}
+
+/// Total CPU time (user + kernel) of a process, in ms.
+pub fn cpu_ms(pid: u32) -> Option<u64> {
+    use windows::Win32::System::Threading::*;
+    unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let (mut c, mut e, mut k, mut u) = Default::default();
+        let ok = GetProcessTimes(p, &mut c, &mut e, &mut k, &mut u).is_ok();
+        let _ = CloseHandle(p);
+        let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+        ok.then(|| (t(k) + t(u)) / 10_000)
+    }
+}
+
+/// Screenshot of a screen rect to a PNG (debug aid, via PowerShell + System.Drawing).
+pub fn screenshot(r: &RECT, path: &std::path::Path) {
+    let cmd = format!(
+        "Add-Type -AssemblyName System.Drawing; $b = New-Object Drawing.Bitmap({w},{h}); $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen({x},{y},0,0,$b.Size); $b.Save('{p}')",
+        w = r.right - r.left,
+        h = r.bottom - r.top,
+        x = r.left,
+        y = r.top,
+        p = path.display()
+    );
+    let _ = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &cmd]).output();
+}
+
 pub fn click(p: POINT) {
     let mut saved = POINT::default();
     unsafe {

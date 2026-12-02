@@ -284,4 +284,12 @@ impl WindowOps for Win32Ops {
             hide_show_cycle(h);
         }
     }
+
+    /// Top of the z-order (above its sibling owned windows) without activating it.
+    fn raise(&mut self, h: Hwnd) {
+        if is_hung(h) {
+            return; // retried on a later relayout
+        }
+        set_pos(h, Some(HWND_TOP), Rect::default(), SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
 }

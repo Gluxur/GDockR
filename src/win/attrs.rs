@@ -50,10 +50,14 @@ pub fn class_name(h: Hwnd) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
+/// Title of a (possibly third-party) window, NON-blocking: `InternalGetWindowText`
+/// reads the caption text stored by the system and never sends `WM_GETTEXT`, so a
+/// hung or slow window cannot stall the frame (a `SendMessageTimeout` with
+/// `SMTO_BLOCK` could cost up to its timeout on every title change).
 pub fn window_title(h: Hwnd) -> String {
     let mut buf = [0u16; 512];
-    let n = unsafe { GetWindowTextW(hwnd(h), &mut buf) };
-    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    let n = unsafe { InternalGetWindowText(hwnd(h), &mut buf) };
+    String::from_utf16_lossy(&buf[..n.clamp(0, buf.len() as i32 - 1) as usize])
 }
 
 /// `Some(elevated)` for a process handle's token, `None` if the token cannot be queried.

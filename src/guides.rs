@@ -93,11 +93,17 @@ fn quarter(r: Rect, side: Side) -> Rect {
     }
 }
 
+/// Zone de l'arbre (client moins les bandes) en coordonnees ecran.
+fn inner_screen(computed: &Computed, client_screen: Rect) -> Rect {
+    let i = computed.inner;
+    Rect::new(i.x + client_screen.x, i.y + client_screen.y, i.w, i.h)
+}
+
 /// Rectangle d'apercu en coordonnees ecran.
 pub fn preview_rect(target: DropTarget, computed: &Computed, client_screen: Rect) -> Rect {
     match target {
-        DropTarget::Root => client_screen,
-        DropTarget::FrameEdge(side) => quarter(client_screen, side),
+        DropTarget::Root => inner_screen(computed, client_screen),
+        DropTarget::FrameEdge(side) => quarter(inner_screen(computed, client_screen), side),
         DropTarget::Group { group, side } => {
             match computed.groups.iter().find(|g| g.id == group) {
                 None => client_screen,
@@ -123,7 +129,7 @@ mod tests {
     use super::*;
     use crate::layout::{GroupGeom, Layout, Metrics};
 
-    const M: Metrics = Metrics { tab_strip_h: 30, splitter: 6, min_pane: 80 };
+    const M: Metrics = Metrics { tab_strip_h: 30, splitter: 6, min_pane: 80, band: 24 };
 
     fn one_group(client: Rect) -> (Computed, u32) {
         let mut l = Layout::new();
@@ -182,15 +188,31 @@ mod tests {
                 active: 0,
             }],
             splitters: vec![],
+            ..Default::default()
         };
         let r = preview_rect(DropTarget::Group { group: 7, side: Some(Side::Left) }, &c, client);
         assert_eq!(r, Rect::new(100, 130, 500, 770));
     }
 
     #[test]
+    fn preview_root_and_edge_use_inner_not_client_when_band_present() {
+        let client = Rect::new(100, 100, 1000, 800);
+        let c = Computed { inner: Rect::new(24, 0, 976, 800), ..Default::default() };
+        assert_eq!(preview_rect(DropTarget::Root, &c, client), Rect::new(124, 100, 976, 800));
+        assert_eq!(
+            preview_rect(DropTarget::FrameEdge(Side::Right), &c, client),
+            Rect::new(124 + 976 - 244, 100, 244, 800)
+        );
+        assert_eq!(
+            preview_rect(DropTarget::FrameEdge(Side::Left), &c, client),
+            Rect::new(124, 100, 244, 800)
+        );
+    }
+
+    #[test]
     fn preview_frame_edge_right_quarter() {
         let client = Rect::new(0, 0, 1000, 800);
-        let c = Computed { groups: vec![], splitters: vec![] };
+        let c = Computed { inner: Rect::new(0, 0, 1000, 800), ..Default::default() };
         let r = preview_rect(DropTarget::FrameEdge(Side::Right), &c, client);
         assert_eq!(r, Rect::new(750, 0, 250, 800));
     }

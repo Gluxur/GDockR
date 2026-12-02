@@ -1,4 +1,5 @@
-//! Direct2D / DirectWrite rendering of the frame client area (tab strips, splitters).
+//! Direct2D / DirectWrite rendering of the frame client area (tab strips, pins,
+//! auto-hide bands, splitters) and of the open panel's header popup.
 //! Device-dependent resources are dropped on `D2DERR_RECREATE_TARGET` and rebuilt
 //! on the next paint. The render target uses 96 DPI so one unit = one pixel; sizes
 //! are scaled by the frame's DPI scale explicitly.
@@ -7,9 +8,15 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Imaging::IWICBitmap;
 use windows::core::w;
+use windows_numerics::{Matrix3x2, Vector2};
 
+use std::collections::HashMap;
+
+use crate::framehit::{TAB_ICON_DIP, band_tab_content, tab_content};
 use crate::geom::Rect;
+use crate::layout::Side;
 
 const BG: u32 = 0x1E1E1E;
 const STRIP: u32 = 0x252526;
@@ -18,7 +25,29 @@ const ACCENT: u32 = 0x007ACC;
 const TEXT: u32 = 0xCCCCCC;
 const TEXT_EMPTY: u32 = 0x6E6E6E;
 const SEPARATOR: u32 = 0x2D2D30;
+const BAND: u32 = 0x2D2D30;
 
+/// Application icon of a docked window (`icon.rs`): device-independent PBGRA pixels.
+/// `id` is unique per fetch: views compare by it, renderers key their D2D copies on it.
+#[derive(Clone)]
+pub struct TabIcon {
+    pub id: u64,
+    pub bitmap: IWICBitmap,
+}
+
+impl PartialEq for TabIcon {
+    fn eq(&self, o: &Self) -> bool {
+        self.id == o.id
+    }
+}
+
+impl std::fmt::Debug for TabIcon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "TabIcon({})", self.id)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct TabView {
     pub rect: Rect,
     pub close: Rect,
@@ -26,17 +55,39 @@ pub struct TabView {
     pub active: bool,
     /// Window gone: greyed italic title.
     pub empty: bool,
+    pub icon: Option<TabIcon>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct GroupView {
     pub strip: Rect,
     pub tabs: Vec<TabView>,
+    /// Pin button; `pinned` = group in the tree (vertical pin), else auto-hide (sideways pin).
+    pub pin: Option<Rect>,
+    pub pinned: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BandTabView {
+    pub rect: Rect,
+    pub title: String,
+    /// Tab of the open panel (highlighted).
+    pub open: bool,
+    pub icon: Option<TabIcon>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BandView {
+    pub side: Side,
+    pub rect: Rect,
+    pub tabs: Vec<BandTabView>,
 }
 
 #[derive(Default)]
 pub struct Scene {
     pub groups: Vec<GroupView>,
     pub splitters: Vec<Rect>,
+    pub bands: Vec<BandView>,
 }
 
 struct Formats {
@@ -53,6 +104,9 @@ pub struct Renderer {
     target: Option<ID2D1HwndRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
     formats: Option<Formats>,
+    /// D2D copies of the scene's icons (device-dependent): id -> (pixel size, bitmap);
+    /// `None` = creation failed at that size, not retried before `discard()`.
+    icons: HashMap<u64, (u32, Option<ID2D1Bitmap>)>,
 }
 
 fn color(rgb: u32) -> D2D1_COLOR_F {
@@ -73,7 +127,7 @@ impl Renderer {
         unsafe {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            Ok(Renderer { d2d, dwrite, target: None, brush: None, formats: None })
+            Ok(Renderer { d2d, dwrite, target: None, brush: None, formats: None, icons: HashMap::new() })
         }
     }
 
@@ -145,8 +199,30 @@ impl Renderer {
     }
 
     fn discard(&mut self) {
+        self.icons.clear();
         self.brush = None;
         self.target = None;
+    }
+
+    /// D2D bitmaps for every icon of `scene` at `px` x `px`; the others are freed
+    /// (slot removed or icon replaced).
+    fn prepare_icons(&mut self, scene: &Scene, px: u32) {
+        let Some(t) = &self.target else { return };
+        let icons = scene
+            .groups
+            .iter()
+            .flat_map(|g| g.tabs.iter().filter_map(|t| t.icon.as_ref()))
+            .chain(scene.bands.iter().flat_map(|b| b.tabs.iter().filter_map(|t| t.icon.as_ref())));
+        let mut used = Vec::new();
+        for icon in icons {
+            used.push(icon.id);
+            if self.icons.get(&icon.id).is_some_and(|(s, _)| *s == px) {
+                continue;
+            }
+            let bmp = super::icon::scaled(icon, px).and_then(|src| unsafe { t.CreateBitmapFromWicBitmap(&src, None) }.ok());
+            self.icons.insert(icon.id, (px, bmp));
+        }
+        self.icons.retain(|id, _| used.contains(id));
     }
 
     /// Draws the scene (call between BeginPaint / EndPaint).
@@ -154,11 +230,17 @@ impl Renderer {
         if self.ensure_formats(scale).is_err() || self.ensure_target(hwnd).is_err() {
             return;
         }
+        let px = |v: f32| (v * scale).round() as i32;
+        self.prepare_icons(scene, px(TAB_ICON_DIP).max(1) as u32);
         let (Some(t), Some(b), Some(f)) = (self.target.clone(), self.brush.clone(), self.formats.as_ref()) else {
             return;
         };
-        let px = |v: f32| (v * scale).round() as i32;
+        let icons = &self.icons;
+        let bitmap = |i: &Option<TabIcon>| i.as_ref().and_then(|i| icons.get(&i.id)).and_then(|(_, b)| b.clone());
         unsafe {
+            let image = |bmp: &ID2D1Bitmap, r: Rect, opacity: f32| {
+                t.DrawBitmap(bmp, Some(&rf(r)), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            };
             t.BeginDraw();
             t.Clear(Some(&color(BG)));
             let fill = |r: Rect, c: u32| {
@@ -174,7 +256,7 @@ impl Renderer {
                 t.DrawText(&wide, fmt, &rf(r), &b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
             };
 
-            if scene.groups.is_empty() {
+            if scene.groups.is_empty() && scene.bands.is_empty() {
                 let mut r = RECT::default();
                 let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut r);
                 let client = Rect::new(0, 0, r.right, r.bottom);
@@ -190,12 +272,48 @@ impl Renderer {
                     }
                     // separator on the right edge of each tab
                     fill(Rect::new(tab.rect.x + tab.rect.w - 1, tab.rect.y + px(6.0), 1, tab.rect.h - px(12.0)), SEPARATOR);
-                    let pad = px(8.0);
-                    let title_r = Rect::new(tab.rect.x + pad, tab.rect.y, tab.close.x - px(4.0) - (tab.rect.x + pad), tab.rect.h);
+                    let bmp = bitmap(&tab.icon);
+                    let (icon_r, title_r) = tab_content(tab.rect, tab.close.x - px(4.0), bmp.is_some(), scale);
+                    if let (Some(bmp), Some(r)) = (&bmp, icon_r) {
+                        image(bmp, r, if tab.empty { 0.5 } else { 1.0 });
+                    }
                     let (fmt, c) = if tab.empty { (&f.italic, TEXT_EMPTY) } else { (&f.normal, TEXT) };
                     let title = if tab.title.is_empty() { "(sans titre)" } else { tab.title.as_str() };
                     text(title, title_r, fmt, c);
                     text("\u{2715}", tab.close, &f.glyph, if tab.empty { TEXT_EMPTY } else { TEXT });
+                }
+                if let Some(pin) = g.pin {
+                    draw_pin(&t, &b, pin, g.pinned, scale);
+                }
+            }
+            for band in &scene.bands {
+                fill(band.rect, BAND);
+                let vertical = matches!(band.side, Side::Left | Side::Right);
+                for tab in &band.tabs {
+                    let r = tab.rect;
+                    if tab.open {
+                        fill(r, ACCENT);
+                    }
+                    // 1 px gap between tabs (end edge).
+                    let gap = if vertical { Rect::new(r.x, r.y + r.h - 1, r.w, 1) } else { Rect::new(r.x + r.w - 1, r.y, 1, r.h) };
+                    fill(gap, BG);
+                    let title = if tab.title.is_empty() { "(sans titre)" } else { tab.title.as_str() };
+                    let bmp = bitmap(&tab.icon);
+                    let (icon_r, text_r) = band_tab_content(r, vertical, bmp.is_some(), scale);
+                    if let (Some(bmp), Some(ir)) = (&bmp, icon_r) {
+                        image(bmp, ir, 1.0); // upright, even on a vertical band
+                    }
+                    if vertical {
+                        // Text laid out horizontally in a (h x w) box centred on the tab,
+                        // then rotated 90 degrees clockwise around the tab centre.
+                        let c = r.center();
+                        let boxed = text_r;
+                        t.SetTransform(&Matrix3x2::rotation_around(90.0, Vector2 { x: c.x as f32, y: c.y as f32 }));
+                        text(title, boxed, &f.normal, TEXT);
+                        t.SetTransform(&Matrix3x2::identity());
+                    } else {
+                        text(title, text_r, &f.normal, TEXT);
+                    }
                 }
             }
             for s in &scene.splitters {
@@ -207,6 +325,32 @@ impl Renderer {
                 self.discard();
                 let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
             }
+        }
+    }
+}
+
+/// Pin glyph drawn with D2D primitives (head, collar, needle), in the text colour.
+/// `pinned`: needle pointing down (group docked in the tree); otherwise rotated 90
+/// degrees clockwise, needle pointing left (auto-hide group, as in Visual Studio).
+fn draw_pin(t: &ID2D1HwndRenderTarget, b: &ID2D1SolidColorBrush, r: Rect, pinned: bool, scale: f32) {
+    let s = r.w.min(r.h) as f32;
+    let (x0, y0) = (r.x as f32 + (r.w as f32 - s) / 2.0, r.y as f32 + (r.h as f32 - s) / 2.0);
+    let p = |fx: f32, fy: f32| Vector2 { x: x0 + fx * s, y: y0 + fy * s };
+    let stroke = scale.max(1.0);
+    unsafe {
+        b.SetColor(&color(TEXT));
+        if !pinned {
+            let c = Vector2 { x: x0 + s / 2.0, y: y0 + s / 2.0 };
+            t.SetTransform(&Matrix3x2::rotation_around(90.0, c));
+        }
+        let (a, z) = (p(0.34, 0.08), p(0.66, 0.50));
+        t.DrawRectangle(&D2D_RECT_F { left: a.x, top: a.y, right: z.x, bottom: z.y }, b, stroke, None);
+        // Inner stripe of the head (gives the VS look at small sizes).
+        t.DrawLine(p(0.56, 0.12), p(0.56, 0.48), b, stroke, None);
+        t.DrawLine(p(0.18, 0.52), p(0.82, 0.52), b, stroke, None);
+        t.DrawLine(p(0.5, 0.52), p(0.5, 0.94), b, stroke, None);
+        if !pinned {
+            t.SetTransform(&Matrix3x2::identity());
         }
     }
 }
