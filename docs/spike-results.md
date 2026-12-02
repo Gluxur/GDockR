@@ -32,7 +32,14 @@ Les spikes sont **automatisés** : aucun humain ne glissait les fenêtres.
   L'appli est replacée par `BeginDeferWindowPos`/`DeferWindowPos`/`EndDeferWindowPos`, soit dans
   `WM_WINDOWPOSCHANGED`, soit dans `WM_WINDOWPOSCHANGING` (rect proposé). La compensation se fait par
   `DWMWA_EXTENDED_FRAME_BOUNDS`, des deux côtés. Juste après chaque replacement, on compare `GetWindowRect`
-  de l'appli au rect attendu, ainsi qu'après chaque pas du cadre.
+  de l'appli au rect attendu, ainsi qu'après chaque pas du cadre. Ce contrôle prouve seulement que l'appel
+  a réussi : il ne mesure pas le décalage.
+- **(d) mesure réelle du décalage** (`SPIKE_LAG=1`, ronde de correction 1) : pendant un vrai glisser
+  `SendInput` du cadre, un **thread séparé** relève en boucle `GetWindowRect` du cadre **et** de l'appli,
+  toutes les 0,25 ms environ. Un relevé est « divergent » quand le décalage de l'appli par rapport au cadre
+  (`app.left - frame.right`, `app.top - frame.top`) s'écarte de plus de 1 px du décalage ancré. Un épisode de
+  divergence va du premier relevé divergent au premier relevé de nouveau aligné. La mesure est faite 3 fois
+  par mode (environ 650 ms par glisser), sur Notepad, Explorer et Chrome.
 - **(e)** On fait `SW_HIDE`, puis `SW_SHOW`. On vérifie que l'appli est visible, non masquée par DWM (non
   « cloaked »), qu'elle répond (`SendMessageTimeout(WM_NULL)` < 2 s), que son rect n'a pas changé, qu'elle est
   toujours possédée, et que l'enfant `CoreWindow` existe (pour l'UWP).
@@ -111,6 +118,8 @@ Notes :
 
   `DeferWindowPos` inter-processus est synchrone et coûte en moyenne 0,6 à 1,5 ms par replacement (max 5,6 ms,
   Explorer). Ces mesures valent aussi pour la Calculatrice : le replacement ne dépend pas de l'owner.
+  Ce « 100 % » vient d'un contrôle fait juste après l'appel synchrone. Il ne départage **pas** les deux points
+  d'accroche. La vraie mesure du décalage est ci-dessous.
   **Le retard ou le scintillement visuel est à confirmer par l'utilisateur (tâche 9).**
 - **(e)** Sur les 6 applis : `SW_HIDE` masque bien l'appli. Après `SW_SHOW`, elle est visible, non masquée par DWM,
   elle répond, son rect est inchangé et l'owner est conservé. Pour la Calculatrice, l'enfant `CoreWindow` est
@@ -121,24 +130,50 @@ Notes :
   tâches **ne revient pas** de lui-même après la restauration de l'owner. Il revient après un cycle
   `SW_HIDE` + `SW_SHOWNA`, vérifié sur les 5 applis. Le moteur doit donc faire ce cycle en libérant une fenêtre.
 - **(g)** Si le cadre est détruit alors qu'il possède encore l'appli, les 5 applis **survivent** : elles restent
-  visibles et `GW_OWNER` repasse à 0. Un crash du cadre ne détruit donc pas les fenêtres hébergées. En revanche,
-  leur bouton de barre des tâches n'est probablement pas rétabli sans cycle masquer/afficher : à garder en tête
-  pour la récupération après crash.
+  visibles et `GW_OWNER` repasse à 0. Un crash du cadre ne détruit donc pas les fenêtres hébergées. Ronde de
+  correction 1 : le spike remet maintenant l'owner d'origine, puis fait le même cycle `SW_HIDE` + `SW_SHOWNA`
+  qu'en (f). Mesuré sur Notepad, Explorer et Chrome, le bouton de l'appli est **absent** de la barre des tâches
+  juste après la restauration de l'owner, puis **revient** après le cycle. (Le seul écart restant dans le diff
+  est le bouton du cadre de test détruit, `spike_owner.exe`.) La récupération après crash devra donc faire ce
+  cycle.
+
+### (d) Décalage mesuré pendant un vrai glisser (thread d'échantillonnage, environ 0,25 ms)
+
+| Appli | Accroche | Replacements | Relevés | Relevés divergents | Épisodes | Médiane | p95 | Max |
+|---|---|---|---|---|---|---|---|---|
+| Notepad | CHANGED | 122 | 7752 | 2,53 % | 109 | 0,50 ms | 0,75 ms | 1,75 ms |
+| Notepad | CHANGING | 92 | 7389 | 3,18 % | 86 | 0,50 ms | 1,25 ms | 1,75 ms |
+| Explorer | CHANGED | 174 | 8027 | 3,54 % | 157 | 0,50 ms | 0,75 ms | 1,50 ms |
+| Explorer | CHANGING | 117 | 7694 | 6,41 % | 107 | 1,02 ms | 1,75 ms | 2,50 ms |
+| Chrome | CHANGED | 166 | 8311 | 3,71 % | 155 | 0,50 ms | 0,76 ms | 3,00 ms |
+| Chrome | CHANGING | 193 | 7960 | 5,58 % | 184 | 0,50 ms | 1,00 ms | 1,50 ms |
+
+Lecture des résultats :
+
+- **Contrainte globale** (« aucune fenêtre ne traîne visiblement plus d'environ une frame, 16 ms à 60 Hz ») :
+  **respectée** au niveau du gestionnaire de fenêtres. Le pire épisode mesuré dure 3,0 ms et le p95 reste
+  ≤ 1,75 ms, soit 5 à 10 fois sous les 16 ms.
+- **CHANGED fait mieux sur les 3 applis**, avec moins de relevés divergents (2,5–3,7 % contre 3,2–6,4 %) et un p95
+  plus bas (0,75 ms contre 1,0–1,75 ms). Le max n'est pas plus bas partout : Chrome fait 3,0 ms en CHANGED contre
+  1,5 ms en CHANGING. Comme prévu, en CHANGING l'appli part *avant* le cadre. La fenêtre de divergence n'en est
+  pas plus courte : le replacement inter-processus prend environ 1 ms, et le cadre bouge ensuite.
+- **Limite de la mesure** : `GetWindowRect` lit l'état du gestionnaire de fenêtres, pas les pixels composés par
+  DWM. Un épisode de moins de 3 ms ne se voit que s'il chevauche le moment où DWM compose une image. Environ 3 %
+  du temps est divergent, ce qui donne au pire de l'ordre de 3 % d'images composées avec l'appli décalée d'un pas
+  pendant une image. **Le rendu visuel reste à confirmer par l'utilisateur (tâche 9).**
 
 ### Meilleur point d'accroche pour (d)
 
-**`WM_WINDOWPOSCHANGED` est retenu.**
-
-Les deux points d'accroche sont équivalents en synchronisation : 100 % dans les deux cas. `WM_WINDOWPOSCHANGED`
-l'emporte pour trois raisons :
+**`WM_WINDOWPOSCHANGED` est retenu.** La mesure réelle du décalage le place devant sur les 3 applis : moins de
+relevés divergents, p95 plus bas, et tout reste bien sous les 16 ms. Il a aussi trois avantages de conception :
 
 - il travaille sur le rect **définitif** du cadre, alors que le rect proposé dans `CHANGING` peut encore être
   corrigé (taille min/max, snap) ;
 - il est un peu moins coûteux : moyenne plus basse sur 5 applis sur 6 en pas programmatiques ;
 - il ne reçoit pas les replacements en double de `CHANGING` (Chrome : 63 contre 37 en vrai glisser).
 
-`WM_WINDOWPOSCHANGING` garde un avantage théorique : l'appli est déplacée *avant* le cadre. Si l'utilisateur voit
-un décalage d'une image en tâche 9, on basculera sur `CHANGING`.
+`WM_WINDOWPOSCHANGING` garde un avantage théorique : l'appli est déplacée *avant* le cadre. Mais la mesure ne
+montre aucun gain. Si l'utilisateur voit un décalage d'une image en tâche 9, on essaiera quand même `CHANGING`.
 
 ## Étape 4 — Constantes (`src/config.rs`)
 
@@ -153,7 +188,8 @@ La règle « Stop si la majorité de la palette échoue » ne s'applique pas : 5
 ## Points ouverts / à confirmer par l'utilisateur (tâche 9)
 
 1. Le retard ou le scintillement visuel pendant le déplacement rapide du cadre, avec `WM_WINDOWPOSCHANGED`
-   (et, si besoin, avec `CHANGING`).
+   (et, si besoin, avec `CHANGING`). Au niveau du gestionnaire de fenêtres, le décalage mesuré est ≤ 3 ms
+   (p95 ≤ 0,75 ms en CHANGED), mais les pixels composés par DWM n'ont pas été mesurés.
 2. L'aspect d'Alt-Tab avec des fenêtres possédées : absence d'entrée séparée, et ce que montre la vignette du cadre.
 3. Le rendu correct du contenu après `SW_HIDE`/`SW_SHOW` (Chrome, Terminal, Word).
 4. VS Code n'a pas été testé (absent). C'est une appli Electron (`Chrome_WidgetWin_1`), on s'attend donc au même

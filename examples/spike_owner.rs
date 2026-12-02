@@ -254,11 +254,97 @@ struct Res {
     d_changing: String,
     d_drag_changed: String,
     d_drag_changing: String,
+    lag_changed: String,
+    lag_changing: String,
     e: Option<bool>,
     e_note: String,
     f: Option<bool>,
     f_note: String,
     g_note: String,
+}
+
+/// Real lag measurement for (d): while the frame is dragged by its caption with
+/// SendInput (modal move loop), a separate thread samples GetWindowRect of the
+/// frame AND the app as fast as it can (spin, ~0.1-0.3 ms). A sample is
+/// "diverged" when the app's offset to the frame differs from the docked offset.
+/// Returns (summary, diverged %, p95 episode ms, max episode ms).
+fn lag_run(frame: HWND, app: HWND, mode: Mode, runs: i32) -> (String, f64, f64, f64) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fm = margins(frame);
+    let am = margins(app);
+    let wa = work_area();
+    let mut total = 0usize;
+    let mut diverged = 0usize;
+    let mut episodes: Vec<f64> = Vec::new();
+    let mut calls = 0usize;
+    for _ in 0..runs {
+        unsafe {
+            let _ = SetWindowPos(frame, None, wa.left + 40, wa.top + 40, FRAME_W, FRAME_H, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        defer_move(app, target_for(window_rect(frame), fm, am));
+        pump(300);
+        let (f0, a0) = (window_rect(frame), window_rect(app));
+        let (dx0, dy0) = (a0.left - f0.right, a0.top - f0.top);
+        FOLLOW.with_borrow_mut(|f| {
+            *f = Some(Follow { app, mode, fm, am, calls: 0, in_sync: 0, total_us: 0, max_us: 0 })
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let (fh, ah) = (frame.0 as isize, app.0 as isize);
+        let st = stop.clone();
+        let sampler = std::thread::spawn(move || {
+            let (frame, app) = (HWND(fh as *mut _), HWND(ah as *mut _));
+            let t0 = Instant::now();
+            let mut samples: Vec<(f64, bool, bool)> = Vec::with_capacity(20000); // (ms, diverged, frame moved)
+            let mut next = 0.0f64;
+            while !st.load(Ordering::Relaxed) {
+                let now = t0.elapsed().as_secs_f64() * 1000.0;
+                if now < next {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                next = now + 0.25;
+                let f = window_rect(frame);
+                let a = window_rect(app);
+                let d = (a.left - f.right - dx0).abs() > 1 || (a.top - f.top - dy0).abs() > 1;
+                samples.push((now, d, f.left != f0.left || f.top != f0.top));
+            }
+            samples
+        });
+        let fv = visible_rect(frame);
+        let p = POINT { x: (fv.left + fv.right) / 2, y: fv.top + 15 };
+        drag_threaded(p, 320, 60, 30, 8);
+        stop.store(true, Ordering::Relaxed);
+        let samples = sampler.join().unwrap();
+        calls += FOLLOW.with_borrow_mut(|f| f.take()).map(|f| f.calls).unwrap_or(0);
+        // Only count from the first frame move on (before that nothing moves).
+        let start = samples.iter().position(|s| s.2).unwrap_or(samples.len());
+        let mut ep_start: Option<f64> = None;
+        for s in &samples[start..] {
+            total += 1;
+            if s.1 {
+                diverged += 1;
+                if ep_start.is_none() {
+                    ep_start = Some(s.0);
+                }
+            } else if let Some(b) = ep_start.take() {
+                episodes.push(s.0 - b);
+            }
+        }
+        if let (Some(b), Some(last)) = (ep_start, samples.last()) {
+            episodes.push(last.0 - b);
+        }
+    }
+    episodes.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let pct = if total > 0 { 100.0 * diverged as f64 / total as f64 } else { 0.0 };
+    let p95 = if episodes.is_empty() { 0.0 } else { episodes[((episodes.len() as f64 * 0.95).ceil() as usize).max(1) - 1] };
+    let max = episodes.last().copied().unwrap_or(0.0);
+    let med = if episodes.is_empty() { 0.0 } else { episodes[episodes.len() / 2] };
+    let s = format!(
+        "{runs} drags, {calls} re-placements, {total} samples, diverged {diverged} ({pct:.2}%), {} episodes, median {med:.2} ms, p95 {p95:.2} ms, max {max:.2} ms",
+        episodes.len()
+    );
+    (s, pct, p95, max)
 }
 
 fn follow_run(frame: HWND, app: HWND, mode: Mode, drag: bool) -> String {
@@ -391,6 +477,12 @@ fn test_app(uia: &IUIAutomation, name: &str, app: HWND) -> Res {
     println!("  (d) CHANGING steps: {}", r.d_changing);
     println!("  (d) CHANGED  drag : {}", r.d_drag_changed);
     println!("  (d) CHANGING drag : {}", r.d_drag_changing);
+    if std::env::var_os("SPIKE_LAG").is_some() {
+        r.lag_changed = lag_run(frame, app, Mode::Changed, 3).0;
+        r.lag_changing = lag_run(frame, app, Mode::Changing, 3).0;
+        println!("  (d) LAG CHANGED : {}", r.lag_changed);
+        println!("  (d) LAG CHANGING: {}", r.lag_changing);
+    }
 
     // (e) SW_HIDE then SW_SHOW
     let rect_before = window_rect(app);
@@ -483,11 +575,21 @@ fn test_app(uia: &IUIAutomation, name: &str, app: HWND) -> Res {
         );
         if alive {
             set_owner(app, orig_owner);
-            if !vis {
-                unsafe {
-                    let _ = ShowWindow(app, SW_SHOWNA);
-                }
+            pump(800);
+            let before_cycle = diff(&tb0, &taskbar_buttons(uia));
+            // Same as (f): a hide/show cycle brings the taskbar button back.
+            unsafe {
+                let _ = ShowWindow(app, SW_HIDE);
             }
+            pump(500);
+            unsafe {
+                let _ = ShowWindow(app, SW_SHOWNA);
+            }
+            pump(1200);
+            r.g_note += &format!(
+                "; owner restored, taskbar vs before owning: {before_cycle}; after hide+show: {}",
+                diff(&tb0, &taskbar_buttons(uia))
+            );
         }
     } else {
         unsafe {
@@ -546,8 +648,8 @@ fn main() {
     }
     println!("\nNotes:");
     for r in &results {
-        println!("- {}:\n  a: {}\n  b: {}\n  c: {}\n  d CHANGED steps: {}\n  d CHANGING steps: {}\n  d CHANGED drag: {}\n  d CHANGING drag: {}\n  e: {}\n  f: {}\n  g: {}",
-            r.name, r.a_note, r.b_note, r.c_note, r.d_changed, r.d_changing, r.d_drag_changed, r.d_drag_changing, r.e_note, r.f_note, r.g_note);
+        println!("- {}:\n  a: {}\n  b: {}\n  c: {}\n  d CHANGED steps: {}\n  d CHANGING steps: {}\n  d CHANGED drag: {}\n  d CHANGING drag: {}\n  d LAG CHANGED: {}\n  d LAG CHANGING: {}\n  e: {}\n  f: {}\n  g: {}",
+            r.name, r.a_note, r.b_note, r.c_note, r.d_changed, r.d_changing, r.d_drag_changed, r.d_drag_changing, r.lag_changed, r.lag_changing, r.e_note, r.f_note, r.g_note);
     }
     let fails = |f: &dyn Fn(&Res) -> Option<bool>| results.iter().filter(|r| f(r) == Some(false)).count();
     let abc = results.iter().filter(|r| r.a == Some(false) || r.b == Some(false) || r.c == Some(false)).count();
