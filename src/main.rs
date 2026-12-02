@@ -8,5 +8,6 @@ mod guides;
 mod layout;
 mod ops;
 mod safety;
+mod win;
 
 fn main() {}
