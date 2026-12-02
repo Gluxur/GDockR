@@ -1,4 +1,5 @@
-//! Direct2D / DirectWrite rendering of the frame client area (tab strips, splitters).
+//! Direct2D / DirectWrite rendering of the frame client area (tab strips, pins,
+//! auto-hide bands, splitters) and of the open panel's header popup.
 //! Device-dependent resources are dropped on `D2DERR_RECREATE_TARGET` and rebuilt
 //! on the next paint. The render target uses 96 DPI so one unit = one pixel; sizes
 //! are scaled by the frame's DPI scale explicitly.
@@ -8,8 +9,10 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::core::w;
+use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::geom::Rect;
+use crate::layout::Side;
 
 const BG: u32 = 0x1E1E1E;
 const STRIP: u32 = 0x252526;
@@ -18,7 +21,9 @@ const ACCENT: u32 = 0x007ACC;
 const TEXT: u32 = 0xCCCCCC;
 const TEXT_EMPTY: u32 = 0x6E6E6E;
 const SEPARATOR: u32 = 0x2D2D30;
+const BAND: u32 = 0x2D2D30;
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct TabView {
     pub rect: Rect,
     pub close: Rect,
@@ -28,15 +33,35 @@ pub struct TabView {
     pub empty: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct GroupView {
     pub strip: Rect,
     pub tabs: Vec<TabView>,
+    /// Pin button; `pinned` = group in the tree (vertical pin), else auto-hide (sideways pin).
+    pub pin: Option<Rect>,
+    pub pinned: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BandTabView {
+    pub rect: Rect,
+    pub title: String,
+    /// Tab of the open panel (highlighted).
+    pub open: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BandView {
+    pub side: Side,
+    pub rect: Rect,
+    pub tabs: Vec<BandTabView>,
 }
 
 #[derive(Default)]
 pub struct Scene {
     pub groups: Vec<GroupView>,
     pub splitters: Vec<Rect>,
+    pub bands: Vec<BandView>,
 }
 
 struct Formats {
@@ -174,7 +199,7 @@ impl Renderer {
                 t.DrawText(&wide, fmt, &rf(r), &b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
             };
 
-            if scene.groups.is_empty() {
+            if scene.groups.is_empty() && scene.bands.is_empty() {
                 let mut r = RECT::default();
                 let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut r);
                 let client = Rect::new(0, 0, r.right, r.bottom);
@@ -197,6 +222,35 @@ impl Renderer {
                     text(title, title_r, fmt, c);
                     text("\u{2715}", tab.close, &f.glyph, if tab.empty { TEXT_EMPTY } else { TEXT });
                 }
+                if let Some(pin) = g.pin {
+                    draw_pin(&t, &b, pin, g.pinned, scale);
+                }
+            }
+            for band in &scene.bands {
+                fill(band.rect, BAND);
+                let vertical = matches!(band.side, Side::Left | Side::Right);
+                for tab in &band.tabs {
+                    let r = tab.rect;
+                    if tab.open {
+                        fill(r, ACCENT);
+                    }
+                    // 1 px gap between tabs (end edge).
+                    let gap = if vertical { Rect::new(r.x, r.y + r.h - 1, r.w, 1) } else { Rect::new(r.x + r.w - 1, r.y, 1, r.h) };
+                    fill(gap, BG);
+                    let title = if tab.title.is_empty() { "(sans titre)" } else { tab.title.as_str() };
+                    let pad = px(8.0);
+                    if vertical {
+                        // Text laid out horizontally in a (h x w) box centred on the tab,
+                        // then rotated 90 degrees clockwise around the tab centre.
+                        let c = r.center();
+                        let boxed = Rect::new(c.x - r.h / 2 + pad, c.y - r.w / 2, r.h - 2 * pad, r.w);
+                        t.SetTransform(&Matrix3x2::rotation_around(90.0, Vector2 { x: c.x as f32, y: c.y as f32 }));
+                        text(title, boxed, &f.normal, TEXT);
+                        t.SetTransform(&Matrix3x2::identity());
+                    } else {
+                        text(title, Rect::new(r.x + pad, r.y, r.w - 2 * pad, r.h), &f.normal, TEXT);
+                    }
+                }
             }
             for s in &scene.splitters {
                 fill(*s, SEPARATOR);
@@ -207,6 +261,32 @@ impl Renderer {
                 self.discard();
                 let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
             }
+        }
+    }
+}
+
+/// Pin glyph drawn with D2D primitives (head, collar, needle), in the text colour.
+/// `pinned`: needle pointing down (group docked in the tree); otherwise rotated 90
+/// degrees clockwise, needle pointing left (auto-hide group, as in Visual Studio).
+fn draw_pin(t: &ID2D1HwndRenderTarget, b: &ID2D1SolidColorBrush, r: Rect, pinned: bool, scale: f32) {
+    let s = r.w.min(r.h) as f32;
+    let (x0, y0) = (r.x as f32 + (r.w as f32 - s) / 2.0, r.y as f32 + (r.h as f32 - s) / 2.0);
+    let p = |fx: f32, fy: f32| Vector2 { x: x0 + fx * s, y: y0 + fy * s };
+    let stroke = scale.max(1.0);
+    unsafe {
+        b.SetColor(&color(TEXT));
+        if !pinned {
+            let c = Vector2 { x: x0 + s / 2.0, y: y0 + s / 2.0 };
+            t.SetTransform(&Matrix3x2::rotation_around(90.0, c));
+        }
+        let (a, z) = (p(0.34, 0.08), p(0.66, 0.50));
+        t.DrawRectangle(&D2D_RECT_F { left: a.x, top: a.y, right: z.x, bottom: z.y }, b, stroke, None);
+        // Inner stripe of the head (gives the VS look at small sizes).
+        t.DrawLine(p(0.56, 0.12), p(0.56, 0.48), b, stroke, None);
+        t.DrawLine(p(0.18, 0.52), p(0.82, 0.52), b, stroke, None);
+        t.DrawLine(p(0.5, 0.52), p(0.5, 0.94), b, stroke, None);
+        if !pinned {
+            t.SetTransform(&Matrix3x2::identity());
         }
     }
 }

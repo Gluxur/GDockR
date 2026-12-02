@@ -1,7 +1,7 @@
 //! Automated smoke test of the real app (no human hands).
 //!
 //! Usage: cargo run --example smoke_app [-- path\to\dockeverything.exe]
-//! (default: target\release\dockeverything.exe)
+//! (default: target\release\dockeverything.exe; env SMOKE_ONLY=E runs part E alone)
 //!
 //! Only touches windows it creates: one throwaway Notepad (launched here) and one
 //! test window owned by this process. Refuses to run if DockEveryThing is already running.
@@ -14,6 +14,13 @@
 //! Part D — tab drag out of the strip (frame mouse capture path): Notepad's tab
 //!   (inactive) is pressed and dragged off the frame's strip and dropped away from any
 //!   guide: Notepad must be undocked (ownerless, visible), the test window stays docked.
+//! Part E — auto-hide: Notepad docked alone, its group's pin clicked (Notepad hidden,
+//!   collapsed into a band on the nearest edge), band tab clicked (Notepad shown inside
+//!   the panel area), click elsewhere in the frame (hidden again), panel reopened and its
+//!   header popup's pin clicked (Notepad visible and docked), frame closed (Notepad
+//!   closed, journal empty). Every position is derived from the frame client rect and
+//!   the layout constants (strip 30, pin 16 @ 4 from the right, band 24, band tab 160,
+//!   panel = 80 % of the inner width for a group that filled the client, in DIP).
 //! Part F — minimized frame + close: Notepad and a STUBBORN test window (ignores
 //!   WM_CLOSE) are docked, the frame is minimized (its owned windows are then hidden by
 //!   the system), then WM_CLOSE is posted to the frame: within 12 s Notepad must be closed
@@ -330,6 +337,185 @@ fn dock_both(frame: HWND, notepad: HWND, testw: HWND) -> bool {
     true
 }
 
+/// Part E geometry (screen points), derived from the frame client and the layout rules.
+struct AutoHideGeom {
+    side: &'static str,
+    /// Pin of the single group (strip at the client top).
+    tree_pin: POINT,
+    /// First (only) band tab.
+    band_tab: POINT,
+    /// Panel content rect (screen).
+    panel_content: RECT,
+    /// Pin in the panel header popup.
+    panel_pin: POINT,
+    /// A frame client point outside the panel, its grip and the band.
+    elsewhere: POINT,
+}
+
+fn autohide_geom(frame: HWND) -> AutoHideGeom {
+    let c = client_screen(frame);
+    let scale = unsafe { GetDpiForWindow(frame) } as f32 / 96.0;
+    let px = |v: f32| (v * scale).round() as i32;
+    let (cw, ch) = (c.right - c.left, c.bottom - c.top);
+    let (strip, pin, margin, band, tab_len, grip) = (px(30.0), px(16.0), px(4.0), px(24.0), px(160.0), px(6.0));
+    let pin_in = |x: i32, y: i32, w: i32| POINT { x: c.left + x + w - margin - pin + pin / 2, y: c.top + y + (strip - pin) / 2 + pin / 2 };
+    // Nearest edge of the group (it fills the client), as `layout::nearest_side`:
+    // normalized distances from the integer centre, ties -> Left, Right, Top, Bottom.
+    let (cx, cy) = (cw / 2, ch / 2);
+    let cands = [
+        ("Left", cx as f64 / cw as f64),
+        ("Right", (cw - cx) as f64 / cw as f64),
+        ("Top", cy as f64 / ch as f64),
+        ("Bottom", (ch - cy) as f64 / ch as f64),
+    ];
+    let mut side = cands[0];
+    for cand in &cands[1..] {
+        if cand.1 < side.1 {
+            side = *cand;
+        }
+    }
+    let side = side.0;
+    // Client coordinates from here. One band on `side`; inner = client minus the band.
+    // The group filled the client (ratio 1.0): the panel is capped at 80 % of the axis.
+    let (band_tab, inner) = match side {
+        "Left" => ((band / 2, tab_len.min(ch) / 2), (band, 0, cw - band, ch)),
+        "Right" => ((cw - band + band / 2, tab_len.min(ch) / 2), (0, 0, cw - band, ch)),
+        "Top" => ((tab_len.min(cw) / 2, band / 2), (0, band, cw, ch - band)),
+        _ => ((tab_len.min(cw) / 2, ch - band + band / 2), (0, 0, cw, ch - band)),
+    };
+    let (ix, iy, iw, ih) = inner;
+    let t = |axis: i32| ((0.8 * axis as f64).round() as i32).min(axis);
+    // Panel rect (x, y, w, h) and a point of `inner` beyond the panel and its grip.
+    let (panel, elsewhere) = match side {
+        "Left" => ((ix, iy, t(iw), ih), (ix + t(iw) + grip + (iw - t(iw) - grip) / 2, iy + ih / 2)),
+        "Right" => ((ix + iw - t(iw), iy, t(iw), ih), (ix + (iw - t(iw) - grip) / 2, iy + ih / 2)),
+        "Top" => ((ix, iy, iw, t(ih)), (ix + iw / 2, iy + t(ih) + grip + (ih - t(ih) - grip) / 2)),
+        _ => ((ix, iy + ih - t(ih), iw, t(ih)), (ix + iw / 2, iy + (ih - t(ih) - grip) / 2)),
+    };
+    let (rx, ry, rw, rh) = panel;
+    let sh = strip.min(rh);
+    AutoHideGeom {
+        side,
+        tree_pin: pin_in(0, 0, cw),
+        band_tab: POINT { x: c.left + band_tab.0, y: c.top + band_tab.1 },
+        panel_content: RECT { left: c.left + rx, top: c.top + ry + sh, right: c.left + rx + rw, bottom: c.top + ry + rh },
+        panel_pin: pin_in(rx, ry, rw),
+        elsewhere: POINT { x: c.left + elsewhere.0, y: c.top + elsewhere.1 },
+    }
+}
+
+/// Frame screenshot into $SMOKE_SHOTS (if set), for a human look at the rendering.
+fn shot(frame: HWND, name: &str) {
+    let Some(dir) = std::env::var_os("SMOKE_SHOTS") else { return };
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(frame, &mut r);
+    }
+    let path = PathBuf::from(dir).join(format!("{name}.png"));
+    screenshot(&r, &path);
+    println!("  screenshot {}", path.display());
+}
+
+fn part_e(exe: &PathBuf) {
+    // ---------------- Part E: auto-hide (pin, band tab, panel) ----------------
+    println!("== Part E: auto-hide pin / band / panel ==");
+    pump(500);
+    let (mut app, frame) = start_app(exe);
+    let notepad = launch_notepad();
+    let (root, _) = targets(frame);
+    if drag_to(notepad, root, false) {
+        check(owner(notepad) == frame && visible(notepad), "E: notepad docked alone (Root)");
+        // SMOKE_E_EVEN=1: even client size -> exact centre tie -> LEFT band (vertical,
+        // rotated tab text). Default: whatever the frame size gives (often Top).
+        if std::env::var("SMOKE_E_EVEN").is_ok() {
+            let c = client_screen(frame);
+            let wr = window_rect(frame);
+            let (dw, dh) = ((c.right - c.left) % 2, (c.bottom - c.top) % 2);
+            unsafe {
+                let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+                let _ = SetWindowPos(frame, None, 0, 0, wr.right - wr.left + dw, wr.bottom - wr.top + dh, flags);
+            }
+            pump(500);
+        }
+        let g = autohide_geom(frame);
+        raise(frame);
+        println!("  pin click at ({},{})", g.tree_pin.x, g.tree_pin.y);
+        click(g.tree_pin);
+        check(wait_until(3, || !visible(notepad)), "E: pin -> notepad hidden (collapsed into a band)");
+        check(owner(notepad) == frame, "E: collapsed notepad still owned by the frame");
+        // Idle with a band (no timer may run at rest).
+        pump(500);
+        let t0 = cpu_ms(app.id());
+        pump(3000);
+        if let (Some(t0), Some(t1)) = (t0, cpu_ms(app.id())) {
+            check(t1 - t0 <= 60, &format!("E: idle CPU with a band: {} ms over 3 s", t1 - t0));
+        }
+        shot(frame, "e1-band");
+        println!("  band on {}: tab click at ({},{})", g.side, g.band_tab.x, g.band_tab.y);
+        click(g.band_tab);
+        check(wait_until(3, || visible(notepad)), "E: band tab -> notepad visible (panel open)");
+        pump(300);
+        let vr = visible_rect(notepad);
+        check(
+            inside(&vr, &g.panel_content, 3) && inside(&g.panel_content, &vr, 3),
+            &format!("E: notepad {} fills the panel area {}", fmt_rect(&vr), fmt_rect(&g.panel_content)),
+        );
+        shot(frame, "e2-panel");
+        println!("  click elsewhere at ({},{})", g.elsewhere.x, g.elsewhere.y);
+        click(g.elsewhere);
+        check(wait_until(3, || !visible(notepad)), "E: click elsewhere in the frame -> notepad hidden");
+        // Extra: resting 400 ms on the band tab opens the panel (no click).
+        let mut saved = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut saved);
+        }
+        hover(g.band_tab);
+        pump(150);
+        let early = visible(notepad);
+        let opened = wait_until(3, || visible(notepad));
+        unsafe {
+            let _ = SetCursorPos(saved.x, saved.y);
+        }
+        check(!early && opened, &format!("E: hover on the band tab opens the panel after the delay (at 150 ms: {early})"));
+        click(g.elsewhere);
+        check(wait_until(3, || !visible(notepad)), "E: click elsewhere closes the hover-opened panel");
+        click(g.band_tab);
+        check(wait_until(3, || visible(notepad)), "E: band tab again -> panel reopened");
+        pump(300);
+        println!("  panel header pin click at ({},{})", g.panel_pin.x, g.panel_pin.y);
+        click(g.panel_pin);
+        pump(300);
+        println!(
+            "  after the panel pin: notepad alive={} visible={} owner={} rect {}",
+            unsafe { IsWindow(Some(notepad)).as_bool() },
+            visible(notepad),
+            hx(owner(notepad)),
+            fmt_rect(&visible_rect(notepad))
+        );
+        let client = client_screen(frame);
+        let docked = wait_until(3, || {
+            let vr = visible_rect(notepad);
+            visible(notepad) && owner(notepad) == frame && inside(&vr, &client, 2) && vr.right - vr.left > (client.right - client.left) * 9 / 10
+        });
+        check(docked, &format!("E: panel pin -> notepad visible and docked in the tree ({})", fmt_rect(&visible_rect(notepad))));
+        check(journal_entries() == 1, &format!("E: journal has 1 entry (got {})", journal_entries()));
+        unsafe {
+            let _ = PostMessageW(Some(frame), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        check(wait_until(12, || unsafe { !IsWindow(Some(notepad)).as_bool() }), "E: notepad closed by the frame WM_CLOSE");
+        check(wait_until(12, || matches!(app.try_wait(), Ok(Some(_)))), "E: app exited");
+        check(journal_entries() == 0, "E: journal empty");
+    }
+    if !matches!(app.try_wait(), Ok(Some(_))) {
+        let _ = app.kill();
+    }
+    unsafe {
+        if IsWindow(Some(notepad)).as_bool() {
+            close(&App { name: "Notepad (E)", hwnd: notepad });
+        }
+    }
+}
+
 fn main() {
     init_dpi();
     let exe = std::env::args()
@@ -340,6 +526,13 @@ fn main() {
     if top_windows().iter().any(|&h| class_name(h) == "DockEveryThingFrame") {
         println!("ABORT: DockEveryThing is already running (not ours to touch)");
         std::process::exit(2);
+    }
+    // SMOKE_ONLY=E: auto-hide part alone (quick iteration).
+    if std::env::var("SMOKE_ONLY").is_ok_and(|v| v == "E") {
+        part_e(&exe);
+        let fails = FAILS.load(Ordering::SeqCst);
+        println!("== part E: {} ==", if fails == 0 { "PASS" } else { "FAILURE(S)" });
+        std::process::exit(if fails > 0 { 1 } else { 0 });
     }
 
     // ---------------- Part A: dock + clean shutdown ----------------
@@ -470,6 +663,8 @@ fn main() {
             let _ = DestroyWindow(testw);
         }
     }
+
+    part_e(&exe);
 
     // ---------------- Part F: minimized frame + WM_CLOSE ----------------
     println!("== Part F: minimized frame + close ==");

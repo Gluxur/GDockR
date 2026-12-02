@@ -17,6 +17,9 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const RESIZE_TOL: i32 = 4;
 /// Tolerance (px) pour considerer qu'un bord n'a pas bouge.
 const EDGE_TOL: i32 = 2;
+/// Au plus une restauration par fenetre sur cet intervalle (`on_minmax`) : une fenetre
+/// qui se re-maximise aussitot ne provoque pas de ping-pong de relayouts.
+const MINMAX_INTERVAL: Duration = Duration::from_millis(500);
 
 /// MOVESIZESTART/END sont aussi emis pour un redimensionnement par les bords.
 /// Un redimensionnement change la taille en gardant au moins un bord vertical ET un
@@ -71,6 +74,8 @@ pub struct Controller<O: WindowOps> {
     scale: f32,
     minimized: bool,
     closing: Option<Instant>,
+    /// Derniere restauration `on_minmax` par fenetre (limitation de frequence).
+    minmax_last: HashMap<Hwnd, Instant>,
 }
 
 fn metrics(scale: f32) -> Metrics {
@@ -103,6 +108,7 @@ impl<O: WindowOps> Controller<O> {
             scale: 1.0,
             minimized: false,
             closing: None,
+            minmax_last: HashMap::new(),
         }
     }
 
@@ -453,10 +459,17 @@ impl<O: WindowOps> Controller<O> {
 
     /// Fenetre dockee minimisee/maximisee par sa propre barre de titre : restauree et
     /// replacee. Ignore les fenetres non dockees et celle en cours de glisser.
-    pub fn on_minmax(&mut self, h: Hwnd) {
-        if self.by_hwnd.contains_key(&h) && self.dragged() != Some(h) {
-            self.relayout();
+    /// Au plus une fois par fenetre toutes les 500 ms (`now` injecte : tests deterministes).
+    pub fn on_minmax(&mut self, h: Hwnd, now: Instant) {
+        if !self.by_hwnd.contains_key(&h) || self.dragged() == Some(h) {
+            return;
         }
+        if self.minmax_last.get(&h).is_some_and(|&t| now.saturating_duration_since(t) < MINMAX_INTERVAL) {
+            return;
+        }
+        self.minmax_last.retain(|&w, &mut t| now.saturating_duration_since(t) < MINMAX_INTERVAL && w != h);
+        self.minmax_last.insert(h, now);
+        self.relayout();
     }
 
     pub fn on_tab_clicked(&mut self, slot: SlotId) {
@@ -1135,13 +1148,45 @@ mod tests {
         let origin = c.ops.rect(10).unwrap();
         c.ops.set_minmax(10, true);
         c.ops.wins.get_mut(&10).unwrap().rect = Some(Rect::new(0, 0, 1920, 1040));
-        c.on_minmax(10);
+        c.on_minmax(10, Instant::now());
         assert!(!c.ops.minmax(10));
         assert_eq!(c.ops.rect(10), Some(origin));
         // Fenetre non dockee : ignoree.
         c.ops.set_minmax(11, true);
-        c.on_minmax(11);
+        c.on_minmax(11, Instant::now());
         assert!(c.ops.minmax(11));
+    }
+
+    #[test]
+    fn on_minmax_rate_limited_per_window() {
+        let mut c = ctl();
+        drop_on(&mut c, 10, DropTarget::Root);
+        let g10 = group_of_hwnd(&c, 10);
+        drop_on(&mut c, 11, DropTarget::Group { group: g10, side: Some(Side::Right) });
+        let t0 = Instant::now();
+        let restores = |c: &Controller<FakeOps>, h: Hwnd| {
+            c.ops.log.iter().filter(|l| **l == format!("restore_if_minmax:{h}")).count()
+        };
+        c.ops.log.clear();
+        c.ops.set_minmax(10, true);
+        c.on_minmax(10, t0);
+        assert_eq!(restores(&c, 10), 1);
+        assert!(!c.ops.minmax(10));
+        // Re-maximisee aussitot : pas de nouvelle restauration avant 500 ms.
+        c.ops.set_minmax(10, true);
+        c.on_minmax(10, t0 + Duration::from_millis(100));
+        c.on_minmax(10, t0 + Duration::from_millis(499));
+        assert_eq!(restores(&c, 10), 1);
+        assert!(c.ops.minmax(10));
+        // Une autre fenetre n'est pas limitee par la premiere...
+        c.ops.set_minmax(11, true);
+        c.on_minmax(11, t0 + Duration::from_millis(200));
+        assert!(!c.ops.minmax(11));
+        // ... et le relayout de 11 a aussi restaure 10 (meme batch).
+        assert!(!c.ops.minmax(10));
+        c.ops.set_minmax(10, true);
+        c.on_minmax(10, t0 + Duration::from_millis(500));
+        assert!(!c.ops.minmax(10), "apres 500 ms : de nouveau restauree");
     }
 
     // ---- auto-hide -------------------------------------------------------

@@ -50,10 +50,27 @@ pub fn class_name(h: Hwnd) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-pub fn window_title(h: Hwnd) -> String {
+/// Title of a (possibly third-party) window via `WM_GETTEXT` with a 200 ms timeout:
+/// `None` if the window is hung or does not answer in time (keep the previous title).
+pub fn window_title(h: Hwnd) -> Option<String> {
     let mut buf = [0u16; 512];
-    let n = unsafe { GetWindowTextW(hwnd(h), &mut buf) };
-    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    let mut copied = 0usize;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            hwnd(h),
+            WM_GETTEXT,
+            WPARAM(buf.len()),
+            LPARAM(buf.as_mut_ptr() as isize),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            200,
+            Some(&mut copied),
+        )
+    };
+    if ok.0 == 0 {
+        return None;
+    }
+    let n = copied.min(buf.len() - 1);
+    Some(String::from_utf16_lossy(&buf[..n]))
 }
 
 /// `Some(elevated)` for a process handle's token, `None` if the token cannot be queried.
