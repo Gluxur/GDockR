@@ -1,0 +1,693 @@
+#![allow(dead_code)]
+//! Pure dock controller: layout, slots, drag state machine, overlay, shutdown.
+//! Drives windows only through `WindowOps` (unit-tested with `FakeOps`).
+
+use crate::config::{OWNER_MODE, OwnerMode};
+use crate::geom::{Point, Rect};
+use crate::guides::{self, Guide};
+use crate::layout::{Computed, DropTarget, Layout, Metrics, SlotId, SplitterId};
+use crate::ops::{Hwnd, WindowOps};
+use crate::safety::Journal;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Slot {
+    pub hwnd: Option<Hwnd>,
+    pub title: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragState {
+    Idle,
+    Foreign { hwnd: Hwnd },
+    Docked { hwnd: Hwnd, slot: SlotId, origin: Rect },
+}
+
+/// Vide = cache.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OverlayState {
+    pub guides: Vec<Guide>,
+    pub highlighted: Option<usize>,
+    pub preview: Option<Rect>,
+}
+
+pub struct Controller<O: WindowOps> {
+    layout: Layout,
+    slots: HashMap<SlotId, Slot>,
+    by_hwnd: HashMap<Hwnd, SlotId>,
+    next_slot: SlotId,
+    drag: DragState,
+    overlay: OverlayState,
+    journal: Journal,
+    journal_path: Option<PathBuf>,
+    ops: O,
+    frame: Hwnd,
+    client_screen: Rect,
+    scale: f32,
+    minimized: bool,
+    closing: Option<Instant>,
+}
+
+fn metrics(scale: f32) -> Metrics {
+    let px = |v: f32| (v * scale).round() as i32;
+    Metrics { tab_strip_h: px(30.0), splitter: px(6.0), min_pane: px(80.0) }
+}
+
+fn offset(r: Rect, by: Rect) -> Rect {
+    Rect::new(r.x + by.x, r.y + by.y, r.w, r.h)
+}
+
+impl<O: WindowOps> Controller<O> {
+    pub fn new(ops: O, frame: Hwnd, journal_path: Option<PathBuf>) -> Self {
+        // Entrees d'une session precedente conservees (jamais ecrasees par un save).
+        let journal = journal_path.as_deref().map(Journal::load).unwrap_or_default();
+        Controller {
+            layout: Layout::new(),
+            slots: HashMap::new(),
+            by_hwnd: HashMap::new(),
+            next_slot: 1,
+            drag: DragState::Idle,
+            overlay: OverlayState::default(),
+            journal,
+            journal_path,
+            ops,
+            frame,
+            client_screen: Rect::default(),
+            scale: 1.0,
+            minimized: false,
+            closing: None,
+        }
+    }
+
+    // ---- helpers -------------------------------------------------------
+
+    fn client_rect(&self) -> Rect {
+        Rect::new(0, 0, self.client_screen.w, self.client_screen.h)
+    }
+
+    fn save_journal(&self) {
+        if let Some(p) = &self.journal_path {
+            let _ = self.journal.save(p);
+        }
+    }
+
+    fn hidden_by_us(&self, h: Hwnd) -> bool {
+        self.journal.entries.get(&(h as i64)).is_some_and(|e| e.hidden_by_us)
+    }
+
+    fn reset_drag(&mut self) {
+        self.drag = DragState::Idle;
+        self.overlay = OverlayState::default();
+    }
+
+    /// Rectangle ecran de l'emplacement d'un slot (contenu de son groupe).
+    fn slot_rect(&self, slot: SlotId) -> Option<Rect> {
+        self.computed()
+            .groups
+            .into_iter()
+            .find(|g| g.slots.contains(&slot))
+            .map(|g| offset(g.content, self.client_screen))
+    }
+
+    fn update_overlay(&mut self, cursor: Point) {
+        let computed = self.computed();
+        let gs = guides::guides(self.client_screen, &computed, cursor, self.scale);
+        let highlighted = gs.iter().position(|g| g.rect.contains(cursor));
+        let preview = highlighted.map(|i| guides::preview_rect(gs[i].target, &computed, self.client_screen));
+        self.overlay = OverlayState { guides: gs, highlighted, preview };
+    }
+
+    fn hit_at(&self, cursor: Point) -> Option<DropTarget> {
+        let computed = self.computed();
+        let gs = guides::guides(self.client_screen, &computed, cursor, self.scale);
+        guides::hit(&gs, cursor)
+    }
+
+    fn live_docked(&self) -> Vec<Hwnd> {
+        let mut v: Vec<Hwnd> =
+            self.slots.values().filter_map(|s| s.hwnd).filter(|&h| self.ops.is_alive(h)).collect();
+        v.sort();
+        v
+    }
+
+    fn relayout(&mut self) {
+        if self.minimized {
+            if OWNER_MODE == OwnerMode::Manual {
+                for h in self.live_docked() {
+                    if !self.hidden_by_us(h) {
+                        self.ops.set_visible(h, false);
+                        self.journal.set_hidden(h, true);
+                    }
+                }
+                self.save_journal();
+            }
+            // Native : le proprietaire (frame) gere la minimisation.
+            return;
+        }
+        let computed = self.computed();
+        let mut batch = Vec::new();
+        let mut show = Vec::new();
+        let mut journal_changed = false;
+        for g in &computed.groups {
+            for (i, sid) in g.slots.iter().enumerate() {
+                let Some(h) = self.slots.get(sid).and_then(|s| s.hwnd) else { continue };
+                if !self.ops.is_alive(h) {
+                    continue;
+                }
+                if i == g.active {
+                    batch.push((h, offset(g.content, self.client_screen)));
+                    if self.hidden_by_us(h) {
+                        show.push(h);
+                    }
+                } else if !self.hidden_by_us(h) {
+                    self.ops.set_visible(h, false);
+                    self.journal.set_hidden(h, true);
+                    journal_changed = true;
+                }
+            }
+        }
+        if !batch.is_empty() {
+            self.ops.place(&batch);
+        }
+        for h in show {
+            self.ops.set_visible(h, true);
+            self.journal.set_hidden(h, false);
+            journal_changed = true;
+        }
+        if journal_changed {
+            self.save_journal();
+        }
+    }
+
+    /// Nouveau slot pour une fenetre etrangere ; false si la prise de possession echoue.
+    fn dock_foreign(&mut self, h: Hwnd, target: DropTarget) -> bool {
+        if !self.ops.is_alive(h) || self.by_hwnd.contains_key(&h) {
+            return false;
+        }
+        let original = self.ops.owner(h);
+        self.journal.record(h, original);
+        match OWNER_MODE {
+            OwnerMode::Native => {
+                if self.ops.set_owner(h, Some(self.frame)).is_err() {
+                    // Fenetre non modifiee : on oublie l'entree sans appel ops.
+                    self.journal.forget(h);
+                    return false;
+                }
+            }
+            OwnerMode::Manual => {
+                self.ops.set_tool_window(h, true);
+                self.journal.set_tool_window(h, true);
+            }
+        }
+        self.save_journal();
+        self.ops.restore_if_minmax(h);
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        self.slots.insert(slot, Slot { hwnd: Some(h), title: String::new() });
+        self.by_hwnd.insert(h, slot);
+        self.layout.dock(slot, target);
+        self.relayout();
+        true
+    }
+
+    fn undock(&mut self, h: Hwnd, slot: SlotId) {
+        self.layout.remove(slot);
+        self.journal.release(h, &mut self.ops);
+        self.slots.remove(&slot);
+        self.by_hwnd.remove(&h);
+        self.save_journal();
+        self.relayout();
+    }
+
+    // ---- events --------------------------------------------------------
+
+    pub fn on_drag_start(&mut self, h: Hwnd, candidate: bool, window_rect: Rect) {
+        if self.closing.is_some() {
+            return;
+        }
+        if let Some(&slot) = self.by_hwnd.get(&h) {
+            let origin = self.slot_rect(slot).unwrap_or(window_rect);
+            self.drag = DragState::Docked { hwnd: h, slot, origin };
+        } else if candidate {
+            self.drag = DragState::Foreign { hwnd: h };
+        } else {
+            return;
+        }
+        self.update_overlay(window_rect.center());
+    }
+
+    pub fn on_drag_move(&mut self, cursor: Point) {
+        if self.drag != DragState::Idle {
+            self.update_overlay(cursor);
+        }
+    }
+
+    pub fn on_drag_end(&mut self, h: Hwnd, cursor: Point, window_rect: Rect) {
+        let drag = self.drag;
+        self.reset_drag();
+        match drag {
+            DragState::Idle => {}
+            DragState::Foreign { hwnd } => {
+                if hwnd != h {
+                    return;
+                }
+                if let Some(target) = self.hit_at(cursor) {
+                    self.dock_foreign(h, target);
+                }
+            }
+            DragState::Docked { hwnd, slot, origin } => {
+                if hwnd != h || !self.slots.contains_key(&slot) {
+                    return;
+                }
+                match self.hit_at(cursor) {
+                    None => {
+                        let threshold = (20.0 * self.scale).round() as i32;
+                        if window_rect.distance_to(&origin) > threshold {
+                            self.undock(h, slot);
+                        } else {
+                            self.relayout();
+                        }
+                    }
+                    Some(target) => {
+                        let own = self.layout.group_of(slot);
+                        let own_len = self
+                            .computed()
+                            .groups
+                            .iter()
+                            .find(|g| Some(g.id) == own)
+                            .map_or(0, |g| g.slots.len());
+                        // Deposer sur son propre groupe (centre, ou bord s'il est seul) = recalage.
+                        let snap_back = matches!(target,
+                            DropTarget::Group { group, side } if Some(group) == own && (side.is_none() || own_len == 1));
+                        if !snap_back {
+                            self.layout.dock(slot, target);
+                        }
+                        self.relayout();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn on_destroyed(&mut self, h: Hwnd) {
+        let dragging = match self.drag {
+            DragState::Foreign { hwnd } | DragState::Docked { hwnd, .. } => hwnd == h,
+            DragState::Idle => false,
+        };
+        if dragging {
+            self.reset_drag();
+        }
+        if let Some(slot) = self.by_hwnd.remove(&h) {
+            // Onglet grise : le slot garde son titre.
+            if let Some(s) = self.slots.get_mut(&slot) {
+                s.hwnd = None;
+            }
+            self.journal.forget(h);
+            self.save_journal();
+        }
+    }
+
+    pub fn on_frame_changed(&mut self, client_screen: Rect, scale: f32, minimized: bool) {
+        self.client_screen = client_screen;
+        self.scale = scale;
+        self.minimized = minimized;
+        self.relayout();
+    }
+
+    pub fn on_tab_clicked(&mut self, slot: SlotId) {
+        self.layout.activate(slot);
+        self.relayout();
+    }
+
+    pub fn on_slot_close(&mut self, slot: SlotId) {
+        let Some(s) = self.slots.get(&slot) else { return };
+        match s.hwnd {
+            // Le slot sera vide par on_destroyed.
+            Some(h) if self.ops.is_alive(h) => self.ops.post_close(h),
+            hwnd => {
+                if let Some(h) = hwnd {
+                    self.by_hwnd.remove(&h);
+                    self.journal.forget(h);
+                    self.save_journal();
+                }
+                self.layout.remove(slot);
+                self.slots.remove(&slot);
+                self.relayout();
+            }
+        }
+    }
+
+    /// `pos_px` en coordonnees client.
+    pub fn on_splitter_drag(&mut self, id: &SplitterId, pos_px: i32) {
+        let client = self.client_rect();
+        self.layout.drag_splitter(id, pos_px, client, &metrics(self.scale));
+        self.relayout();
+    }
+
+    /// Idempotent : stocke seulement.
+    pub fn on_set_title(&mut self, h: Hwnd, title: String) {
+        if let Some(s) = self.by_hwnd.get(&h).and_then(|slot| self.slots.get_mut(slot)) {
+            s.title = title;
+        }
+    }
+
+    /// Point d'accroche Plan 2.
+    pub fn on_before_close(&mut self) {}
+
+    pub fn begin_shutdown(&mut self, now: Instant) {
+        self.on_before_close();
+        self.reset_drag();
+        let live = self.live_docked();
+        for &h in &live {
+            if self.hidden_by_us(h) {
+                self.ops.set_visible(h, true);
+                self.journal.set_hidden(h, false);
+            }
+        }
+        self.save_journal();
+        for &h in &live {
+            self.ops.post_close(h);
+        }
+        self.closing = Some(now);
+    }
+
+    /// true = on peut quitter.
+    pub fn shutdown_tick(&mut self, now: Instant) -> bool {
+        let Some(start) = self.closing else { return false };
+        if self.live_docked().is_empty() {
+            return true;
+        }
+        if now.saturating_duration_since(start) >= SHUTDOWN_TIMEOUT {
+            self.journal.release_all(&mut self.ops);
+            self.save_journal();
+            return true;
+        }
+        false
+    }
+
+    /// Menu tray « Liberer toutes les fenetres ».
+    pub fn release_all(&mut self) {
+        self.reset_drag();
+        self.journal.release_all(&mut self.ops);
+        self.layout = Layout::new();
+        self.slots.clear();
+        self.by_hwnd.clear();
+        self.save_journal();
+    }
+
+    pub fn overlay(&self) -> &OverlayState {
+        &self.overlay
+    }
+
+    /// Geometrie en coordonnees CLIENT.
+    pub fn computed(&self) -> Computed {
+        self.layout.compute(self.client_rect(), &metrics(self.scale))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::Side;
+    use crate::ops::FakeOps;
+
+    const FRAME: Hwnd = 1;
+    const CLIENT: Rect = Rect::new(0, 0, 1000, 800);
+    const WR: Rect = Rect::new(300, 300, 400, 300);
+
+    fn ctl() -> Controller<FakeOps> {
+        let mut ops = FakeOps::new();
+        for h in [10, 11, 12] {
+            ops.add_window(h);
+        }
+        let mut c = Controller::new(ops, FRAME, None);
+        c.on_frame_changed(CLIENT, 1.0, false);
+        c
+    }
+
+    fn group_of_hwnd(c: &Controller<FakeOps>, h: Hwnd) -> u32 {
+        c.layout.group_of(c.by_hwnd[&h]).unwrap()
+    }
+
+    /// Ecran : centre du contenu du groupe.
+    fn group_center(c: &Controller<FakeOps>, group: u32) -> Point {
+        let g = c.computed().groups.into_iter().find(|g| g.id == group).unwrap();
+        Point { x: g.content.center().x + c.client_screen.x, y: g.content.center().y + c.client_screen.y }
+    }
+
+    /// Glisse `h` et le lache sur le guide de `target`.
+    fn drop_on(c: &mut Controller<FakeOps>, h: Hwnd, target: DropTarget) {
+        let wr = c.ops.rect(h).unwrap_or(WR);
+        let start = match target {
+            DropTarget::Group { group, .. } => group_center(c, group),
+            _ => c.client_screen.center(),
+        };
+        c.on_drag_start(h, true, wr);
+        c.on_drag_move(start);
+        let p = c
+            .overlay()
+            .guides
+            .iter()
+            .find(|g| g.target == target)
+            .expect("guide for target")
+            .rect
+            .center();
+        c.on_drag_move(p);
+        c.on_drag_end(h, p, wr);
+    }
+
+    fn place_entries(c: &Controller<FakeOps>) -> Vec<String> {
+        c.ops.log.iter().filter(|l| l.starts_with("place:")).cloned().collect()
+    }
+
+    #[test]
+    fn drag_foreign_onto_root_docks_and_owns() {
+        let mut c = ctl();
+        c.on_drag_start(10, true, WR);
+        c.on_drag_end(10, CLIENT.center(), WR);
+        assert_eq!(c.ops.owner(10), Some(FRAME));
+        let content = c.computed().groups[0].content;
+        assert_eq!(c.ops.rect(10), Some(content));
+        assert!(c.journal.entries.contains_key(&10));
+        assert_eq!(c.drag, DragState::Idle);
+        assert_eq!(*c.overlay(), OverlayState::default());
+    }
+
+    #[test]
+    fn non_candidate_is_ignored() {
+        let mut c = ctl();
+        c.on_drag_start(10, false, WR);
+        assert!(c.overlay().guides.is_empty());
+        c.on_drag_move(CLIENT.center());
+        assert!(c.overlay().guides.is_empty());
+        assert_eq!(c.drag, DragState::Idle);
+    }
+
+    #[test]
+    fn drop_outside_guides_does_nothing() {
+        let mut c = ctl();
+        c.on_drag_start(10, true, WR);
+        c.on_drag_end(10, Point { x: 5, y: 5 }, WR);
+        assert!(c.layout.is_empty());
+        assert!(!c.ops.log.iter().any(|l| l.starts_with("set_owner")));
+        assert!(c.journal.entries.is_empty());
+    }
+
+    #[test]
+    fn docking_restores_minmax_first() {
+        let mut c = ctl();
+        c.ops.set_minmax(10, true);
+        drop_on(&mut c, 10, DropTarget::Root);
+        let restore = c.ops.log.iter().position(|l| l == "restore_if_minmax:10").unwrap();
+        let place = c.ops.log.iter().position(|l| l.starts_with("place:")).unwrap();
+        assert!(restore < place);
+        assert!(!c.ops.minmax(10));
+    }
+
+    #[test]
+    fn redock_moves_without_duplicating() {
+        let mut c = ctl();
+        drop_on(&mut c, 10, DropTarget::Root);
+        let g10 = group_of_hwnd(&c, 10);
+        drop_on(&mut c, 11, DropTarget::Group { group: g10, side: Some(Side::Right) });
+        let g11 = group_of_hwnd(&c, 11);
+        assert_ne!(g10, g11);
+        drop_on(&mut c, 10, DropTarget::Group { group: g11, side: Some(Side::Right) });
+        assert_eq!(c.layout.slots().len(), 2);
+        assert_eq!(c.slots.len(), 2);
+        assert_eq!(c.computed().groups.len(), 2);
+    }
+
+    #[test]
+    fn drop_on_own_single_group_side_snaps_back() {
+        let mut c = ctl();
+        drop_on(&mut c, 10, DropTarget::Root);
+        let g10 = group_of_hwnd(&c, 10);
+        let origin = c.ops.rect(10).unwrap();
+        drop_on(&mut c, 10, DropTarget::Group { group: g10, side: Some(Side::Left) });
+        assert_eq!(group_of_hwnd(&c, 10), g10);
+        assert_eq!(c.ops.rect(10), Some(origin));
+        assert_eq!(c.computed().groups.len(), 1);
+    }
+
+    #[test]
+    fn undock_beyond_threshold_releases() {
+        let mut c = ctl();
+        drop_on(&mut c, 10, DropTarget::Root);
+        let origin = c.ops.rect(10).unwrap();
+        let moved = Rect::new(origin.x + 21, origin.y, origin.w, origin.h);
+        c.on_drag_start(10, true, origin);
+        // (300,200) : dans le contenu, hors de tout guide.
+        c.on_drag_end(10, Point { x: 300, y: 200 }, moved);
+        assert_eq!(c.ops.owner(10), None);
+        assert!(c.journal.entries.is_empty());
+        assert!(c.layout.is_empty());
+        assert!(c.slots.is_empty());
+        assert!(!c.by_hwnd.contains_key(&10));
+    }
+
+    #[test]
+    fn small_move_snaps_back() {
+        let mut c = ctl();
+        drop_on(&mut c, 10, DropTarget::Root);
+        let origin = c.ops.rect(10).unwrap();
+        let moved = Rect::new(origin.x + 20, origin.y, origin.w, origin.h);
+        c.on_drag_start(10, true, origin);
+        c.ops.log.clear();
+        c.on_drag_end(10, Point { x: 300, y: 200 }, moved);
+        assert_eq!(c.ops.owner(10), Some(FRAME));
+        assert_eq!(c.layout.slots().len(), 1);
+        assert_eq!(place_entries(&c), vec!["place:[10]".to_string()]);
+        assert_eq!(c.ops.rect(10), Some(origin));
+    }
+
+    #[test]
+    fn inactive_tab_hidden_active_shown() {
+        let mut c = ctl();
+        drop_on(&mut c, 10, DropTarget::Root);
+        let g10 = group_of_hwnd(&c, 10);
+        drop_on(&mut c, 11, DropTarget::Group { group: g10, side: None });
+        assert!(c.ops.visible(11) && !c.ops.visible(10));
+        assert!(c.journal.entries[&10].hidden_by_us);
+        let s10 = c.by_hwnd[&10];
+        c.on_tab_clicked(s10);
+        assert!(c.ops.visible(10) && !c.ops.visible(11));
+        assert!(!c.journal.entries[&10].hidden_by_us);
+        assert!(c.journal.entries[&11].hidden_by_us);
+    }
+
+    #[test]
+    fn destroyed_during_drag_resets_state() {
+        let mut c = ctl();
+        c.on_drag_start(10, true, WR);
+        c.ops.kill(10);
+        c.on_destroyed(10);
+        assert_eq!(*c.overlay(), OverlayState::default());
+        assert_eq!(c.drag, DragState::Idle);
+        c.on_drag_end(10, CLIENT.center(), WR);
+        assert!(c.layout.is_empty());
+        assert!(c.slots.is_empty());
+    }
+
+    #[test]
+    fn destroyed_docked_window_keeps_greyed_slot() {
+        let mut c = ctl();
+        drop_on(&mut c, 10, DropTarget::Root);
+        let s10 = c.by_hwnd[&10];
+        c.on_set_title(10, "Bloc-notes".into());
+        c.ops.kill(10);
+        c.on_destroyed(10);
+        assert_eq!(c.slots[&s10].hwnd, None);
+        assert_eq!(c.slots[&s10].title, "Bloc-notes");
+        assert!(c.layout.slots().contains(&s10));
+        assert!(c.journal.entries.is_empty());
+        // fermeture de l'onglet grise -> retire
+        c.on_slot_close(s10);
+        assert!(c.layout.is_empty());
+        assert!(c.slots.is_empty());
+    }
+
+    #[test]
+    fn owner_failure_leaves_window_untouched() {
+        let mut c = ctl();
+        c.ops.fail_owner.insert(10);
+        drop_on(&mut c, 10, DropTarget::Root);
+        assert!(c.layout.is_empty());
+        assert!(c.slots.is_empty());
+        assert!(c.journal.entries.is_empty());
+        assert_eq!(c.ops.owner(10), None);
+        assert!(place_entries(&c).is_empty());
+    }
+
+    #[test]
+    fn frame_move_replaces_all_in_one_batch() {
+        let mut c = ctl();
+        drop_on(&mut c, 10, DropTarget::Root);
+        drop_on(&mut c, 11, DropTarget::FrameEdge(Side::Right));
+        drop_on(&mut c, 12, DropTarget::FrameEdge(Side::Bottom));
+        assert_eq!(c.computed().groups.len(), 3);
+        c.ops.log.clear();
+        c.on_frame_changed(Rect::new(50, 50, 1000, 800), 1.0, false);
+        let places = place_entries(&c);
+        assert_eq!(places.len(), 1);
+        assert_eq!(places[0].trim_start_matches("place:[").trim_end_matches(']').split(',').count(), 3);
+        let g = c.computed().groups.into_iter().find(|g| g.slots == vec![c.by_hwnd[&10]]).unwrap();
+        assert_eq!(c.ops.rect(10), Some(Rect::new(g.content.x + 50, g.content.y + 50, g.content.w, g.content.h)));
+    }
+
+    #[test]
+    fn slot_close_posts_close_to_live_window() {
+        let mut c = ctl();
+        drop_on(&mut c, 10, DropTarget::Root);
+        let s10 = c.by_hwnd[&10];
+        c.on_slot_close(s10);
+        assert!(c.ops.closed(10));
+        assert!(c.layout.slots().contains(&s10));
+    }
+
+    #[test]
+    fn release_all_frees_everything() {
+        let mut c = ctl();
+        drop_on(&mut c, 10, DropTarget::Root);
+        let g10 = group_of_hwnd(&c, 10);
+        drop_on(&mut c, 11, DropTarget::Group { group: g10, side: None });
+        c.release_all();
+        assert_eq!((c.ops.owner(10), c.ops.owner(11)), (None, None));
+        assert!(c.ops.visible(10) && c.ops.visible(11));
+        assert!(c.layout.is_empty() && c.slots.is_empty() && c.journal.entries.is_empty());
+    }
+
+    #[test]
+    fn shutdown_closes_then_releases_after_10s() {
+        let mut c = ctl();
+        drop_on(&mut c, 10, DropTarget::Root);
+        let g10 = group_of_hwnd(&c, 10);
+        drop_on(&mut c, 11, DropTarget::Group { group: g10, side: None });
+        assert!(!c.ops.visible(10));
+        let t0 = Instant::now();
+        c.begin_shutdown(t0);
+        assert!(c.ops.closed(10) && c.ops.closed(11));
+        // 10 refuse (reste vivant), 11 meurt
+        c.ops.kill(11);
+        c.on_destroyed(11);
+        assert!(!c.shutdown_tick(t0 + Duration::from_secs(9)));
+        assert!(c.shutdown_tick(t0 + Duration::from_secs(10)));
+        assert_eq!(c.ops.owner(10), None);
+        assert!(c.ops.visible(10));
+    }
+
+    #[test]
+    fn shutdown_ends_early_when_all_closed() {
+        let mut c = ctl();
+        drop_on(&mut c, 10, DropTarget::Root);
+        let t0 = Instant::now();
+        c.begin_shutdown(t0);
+        c.ops.kill(10);
+        c.on_destroyed(10);
+        assert!(c.shutdown_tick(t0 + Duration::from_secs(1)));
+    }
+}

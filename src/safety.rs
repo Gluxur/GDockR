@@ -62,6 +62,11 @@ impl Journal {
         }
     }
 
+    /// Oublie l'entree sans toucher a la fenetre (non modifiee, ou morte).
+    pub fn forget(&mut self, h: Hwnd) {
+        self.entries.remove(&(h as i64));
+    }
+
     /// Restaure puis oublie (l'entree est retiree meme si la fenetre est morte).
     pub fn release(&mut self, h: Hwnd, ops: &mut dyn WindowOps) {
         let Some(e) = self.entries.remove(&(h as i64)) else { return };

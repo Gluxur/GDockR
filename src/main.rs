@@ -2,6 +2,7 @@
 
 mod candidate;
 mod config;
+mod controller;
 mod framehit;
 mod geom;
 mod guides;
