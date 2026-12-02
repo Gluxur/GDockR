@@ -13,6 +13,7 @@
 //! (g) extra: what happens to the app if the owner frame is destroyed (crash safety).
 //! Only windows launched by the spike are touched (unless an HWND is passed).
 
+#![allow(clippy::collapsible_if)]
 mod common;
 
 use std::cell::RefCell;

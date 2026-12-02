@@ -3,8 +3,12 @@
 //! filter, and the out-of-context WinEvent tracker.
 
 pub mod attrs;
+pub mod frame;
 pub mod ops_win32;
+pub mod overlay;
+pub mod render;
 pub mod tracker;
+pub mod tray;
 
 use windows::Win32::Foundation::HWND;
 

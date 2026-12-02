@@ -343,17 +343,16 @@ impl Layout {
         let mut path = Vec::new();
         find_path(self.root.as_ref().unwrap(), group, &mut path);
         let root = self.root.as_mut().unwrap();
-        if let Some((&idx, parent_path)) = path.split_last() {
-            if let Node::Split { orientation: o, children, ratios } = node_at_mut(root, parent_path) {
-                if *o == orientation {
-                    let half = ratios[idx] / 2.0;
-                    ratios[idx] = half;
-                    let at = if side.is_first() { idx } else { idx + 1 };
-                    ratios.insert(at, half);
-                    children.insert(at, new);
-                    return;
-                }
-            }
+        if let Some((&idx, parent_path)) = path.split_last()
+            && let Node::Split { orientation: o, children, ratios } = node_at_mut(root, parent_path)
+            && *o == orientation
+        {
+            let half = ratios[idx] / 2.0;
+            ratios[idx] = half;
+            let at = if side.is_first() { idx } else { idx + 1 };
+            ratios.insert(at, half);
+            children.insert(at, new);
+            return;
         }
         let target = node_at_mut(root, &path);
         let old = std::mem::replace(target, Node::Group(Group { id: 0, slots: vec![], active: 0 }));
@@ -365,18 +364,18 @@ impl Layout {
         let new = self.new_group(slot);
         let orientation = side.orientation();
         let root = self.root.as_mut().unwrap();
-        if let Node::Split { orientation: o, children, ratios } = root {
-            if *o == orientation {
-                ratios.iter_mut().for_each(|r| *r *= 0.75);
-                if side.is_first() {
-                    children.insert(0, new);
-                    ratios.insert(0, 0.25);
-                } else {
-                    children.push(new);
-                    ratios.push(0.25);
-                }
-                return;
+        if let Node::Split { orientation: o, children, ratios } = root
+            && *o == orientation
+        {
+            ratios.iter_mut().for_each(|r| *r *= 0.75);
+            if side.is_first() {
+                children.insert(0, new);
+                ratios.insert(0, 0.25);
+            } else {
+                children.push(new);
+                ratios.push(0.25);
             }
+            return;
         }
         let old = self.root.take().unwrap();
         let (children, ratios) = if side.is_first() {
@@ -397,10 +396,10 @@ impl Layout {
     }
 
     pub fn activate(&mut self, slot: SlotId) {
-        if let Some(root) = self.root.as_mut() {
-            if let Some(g) = find_group_mut(root, &|g| g.slots.contains(&slot)) {
-                g.active = g.slots.iter().position(|&s| s == slot).unwrap();
-            }
+        if let Some(root) = self.root.as_mut()
+            && let Some(g) = find_group_mut(root, &|g| g.slots.contains(&slot))
+        {
+            g.active = g.slots.iter().position(|&s| s == slot).unwrap();
         }
     }
 

@@ -13,6 +13,16 @@ mod common;
 mod candidate;
 #[path = "../src/config.rs"]
 mod config;
+#[path = "../src/controller.rs"]
+mod controller;
+#[path = "../src/framehit.rs"]
+mod framehit;
+#[path = "../src/guides.rs"]
+mod guides;
+#[path = "../src/layout.rs"]
+mod layout;
+#[path = "../src/safety.rs"]
+mod safety;
 #[path = "../src/geom.rs"]
 mod geom;
 #[path = "../src/ops.rs"]

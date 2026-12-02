@@ -422,6 +422,28 @@ impl<O: WindowOps> Controller<O> {
         &self.overlay
     }
 
+    /// Slot (titre, hwnd ; `hwnd == None` = onglet grise) pour le rendu.
+    pub fn slot(&self, id: SlotId) -> Option<&Slot> {
+        self.slots.get(&id)
+    }
+
+    /// Slot occupe par `h`, s'il est docke.
+    pub fn slot_of(&self, h: Hwnd) -> Option<SlotId> {
+        self.by_hwnd.get(&h).copied()
+    }
+
+    /// Fenetre en cours de glisser (etrangere ou dockee).
+    pub fn dragged(&self) -> Option<Hwnd> {
+        match self.drag {
+            DragState::Idle => None,
+            DragState::Foreign { hwnd } | DragState::Docked { hwnd, .. } => Some(hwnd),
+        }
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.closing.is_some()
+    }
+
     /// Geometrie en coordonnees CLIENT.
     pub fn computed(&self) -> Computed {
         self.layout.compute(self.client_rect(), &metrics(self.scale))
@@ -787,5 +809,21 @@ mod tests {
         assert!(c.layout.is_empty());
         c.on_drag_end(10, CLIENT.center(), WR);
         assert_eq!(c.ops.owner(10), Some(FRAME));
+    }
+
+    #[test]
+    fn accessors_expose_slots_and_drag() {
+        let mut c = ctl();
+        assert_eq!(c.dragged(), None);
+        c.on_drag_start(10, true, WR);
+        assert_eq!(c.dragged(), Some(10));
+        c.on_drag_end(10, CLIENT.center(), WR);
+        assert_eq!(c.dragged(), None);
+        let s = c.slot_of(10).unwrap();
+        c.on_set_title(10, "T".into());
+        assert_eq!(c.slot(s), Some(&Slot { hwnd: Some(10), title: "T".into() }));
+        assert!(!c.is_closing());
+        c.begin_shutdown(Instant::now());
+        assert!(c.is_closing());
     }
 }

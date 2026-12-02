@@ -1,7 +1,7 @@
 //! Shared helpers for the throwaway spikes (not a spike itself).
 //! Launches the test palette, finds the NEW window each launch creates,
 //! synthesizes mouse drags with SendInput, and closes only what it launched.
-#![allow(dead_code)]
+#![allow(dead_code, clippy::collapsible_if)]
 
 use std::collections::HashSet;
 use std::path::PathBuf;
