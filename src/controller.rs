@@ -5,7 +5,7 @@
 use crate::config::{OWNER_MODE, OwnerMode};
 use crate::geom::{Point, Rect};
 use crate::guides::{self, Guide};
-use crate::layout::{Computed, DropTarget, GroupId, Layout, Metrics, SlotId, SplitterId};
+use crate::layout::{Computed, DropTarget, GroupId, Layout, Metrics, Orientation, Side, SlotId, SplitterId};
 use crate::ops::{Hwnd, WindowOps};
 use crate::safety::Journal;
 use std::collections::{HashMap, HashSet};
@@ -65,6 +65,9 @@ pub struct Controller<O: WindowOps> {
     drag_start: Rect,
     /// Derniere mise a jour du glisser = redimensionnement (overlay masque).
     resizing: bool,
+    /// Bords (gauche, haut, droite, bas) d'une fenetre dockee deplaces pendant ce
+    /// redimensionnement : ils pilotent les separateurs adjacents (collants jusqu'a la fin).
+    resize_edges: [bool; 4],
     overlay: OverlayState,
     journal: Journal,
     journal_path: Option<PathBuf>,
@@ -101,6 +104,7 @@ impl<O: WindowOps> Controller<O> {
             drag: DragState::Idle,
             drag_start: Rect::default(),
             resizing: false,
+            resize_edges: [false; 4],
             overlay: OverlayState::default(),
             journal,
             journal_path,
@@ -134,6 +138,7 @@ impl<O: WindowOps> Controller<O> {
     fn reset_drag(&mut self) {
         self.drag = DragState::Idle;
         self.resizing = false;
+        self.resize_edges = [false; 4];
         self.overlay = OverlayState::default();
     }
 
@@ -198,7 +203,88 @@ impl<O: WindowOps> Controller<O> {
         }
     }
 
+    /// Redimensionnement d'une fenetre dockee par ses propres bords = redimensionnement
+    /// de sa boite (comportement VS). Chaque bord du rectangle VISIBLE `r` (ecran) qui a
+    /// bouge depuis le debut du glisser deplace le separateur qui touche ce bord de la
+    /// region du groupe (bande + contenu ; pour un arbre imbrique c'est le bon ancetre),
+    /// ou la poignee du panneau auto-hide ouvert. Bord sur le cadre : ignore.
+    /// true si la disposition a ete modifiee.
+    fn resize_box(&mut self, slot: SlotId, r: Rect) -> bool {
+        let s = self.drag_start;
+        let moved = |a: i32, b: i32| (a - b).abs() > EDGE_TOL;
+        let now = [
+            moved(r.x, s.x),
+            moved(r.y, s.y),
+            moved(r.x + r.w, s.x + s.w),
+            moved(r.y + r.h, s.y + s.h),
+        ];
+        for (e, n) in self.resize_edges.iter_mut().zip(now) {
+            *e |= n;
+        }
+        let [left, top, right, bottom] = self.resize_edges;
+        // Bords en coordonnees client.
+        let cs = self.client_screen;
+        let (l, t, rt, b) = (r.x - cs.x, r.y - cs.y, r.x + r.w - cs.x, r.y + r.h - cs.y);
+        let m = metrics(self.scale);
+        let client = self.client_rect();
+        let c = self.computed();
+        if self.layout.open_panel_slot() == Some(slot) {
+            let Some(p) = &c.panel else { return false };
+            // Position de la poignee (cf. `Layout::set_panel_extent`).
+            let pos = match p.side {
+                Side::Left if right => rt,
+                Side::Right if left => l,
+                Side::Top if bottom => b,
+                Side::Bottom if top => t - p.group.strip.h,
+                _ => return false,
+            };
+            self.layout.set_panel_extent(pos, client, &m);
+            return true;
+        }
+        let Some(g) = c.groups.iter().find(|g| g.slots.contains(&slot)) else { return false };
+        let region = Rect::new(g.strip.x, g.strip.y, g.strip.w, g.strip.h + g.content.h);
+        let mut moves = Vec::new();
+        for sp in &c.splitters {
+            let q = sp.rect;
+            // pos = bord lointain de l'enfant gauche/haut (cf. `Layout::drag_splitter`).
+            let pos = if sp.orientation == Orientation::Horizontal {
+                if q.y > region.y || q.y + q.h < region.y + region.h {
+                    continue;
+                }
+                if left && q.x + q.w == region.x {
+                    l - m.splitter
+                } else if right && q.x == region.x + region.w {
+                    rt
+                } else {
+                    continue;
+                }
+            } else {
+                if q.x > region.x || q.x + q.w < region.x + region.w {
+                    continue;
+                }
+                if top && q.y + q.h == region.y {
+                    t - g.strip.h - m.splitter
+                } else if bottom && q.y == region.y + region.h {
+                    b
+                } else {
+                    continue;
+                }
+            };
+            moves.push((sp.id.clone(), pos));
+        }
+        for (id, pos) in &moves {
+            self.layout.drag_splitter(id, *pos, client, &m);
+        }
+        !moves.is_empty()
+    }
+
     fn relayout(&mut self) {
+        self.relayout_except(None);
+    }
+
+    /// `skip` : fenetre en cours de redimensionnement par l'utilisateur (boucle modale du
+    /// systeme) : ni placee ni remontee, pour ne pas lutter contre lui. Placee a la fin.
+    fn relayout_except(&mut self, skip: Option<Hwnd>) {
         // Pendant la grace de fermeture, on ne recache rien (un onglet inactif peut
         // afficher sa boite « enregistrer ? ») : on ne fait que replacer.
         let closing = self.closing.is_some();
@@ -222,6 +308,9 @@ impl<O: WindowOps> Controller<O> {
                     continue;
                 }
                 if i == g.active {
+                    if Some(h) == skip {
+                        continue;
+                    }
                     batch.push((h, offset(g.content, self.client_screen)));
                     if self.hidden_by_us(h) {
                         show.push(h);
@@ -245,6 +334,9 @@ impl<O: WindowOps> Controller<O> {
                     if Some(*sid) == panel_slot
                         && let Some(p) = &computed.panel
                     {
+                        if Some(h) == skip {
+                            continue;
+                        }
                         batch.push((h, offset(p.group.content, self.client_screen)));
                         if self.hidden_by_us(h) {
                             show.push(h);
@@ -353,18 +445,29 @@ impl<O: WindowOps> Controller<O> {
     /// `window_rect` : rectangle VISIBLE courant si connu (None : inchange, ex. glisser
     /// d'onglet ou nous deplacons la fenetre nous-memes). Pendant un redimensionnement
     /// l'overlay reste masque.
-    pub fn on_drag_move(&mut self, cursor: Point, window_rect: Option<Rect>) {
+    /// Redimensionnement d'une fenetre dockee : la boite suit en direct (voisins
+    /// replaces, pas la fenetre elle-meme). true si la disposition a change (le cadre
+    /// redessine ses separateurs).
+    pub fn on_drag_move(&mut self, cursor: Point, window_rect: Option<Rect>) -> bool {
         if self.drag == DragState::Idle {
-            return;
+            return false;
         }
         if let Some(r) = window_rect {
             self.resizing = is_resize(self.drag_start, r);
         }
-        if self.resizing {
-            self.overlay = OverlayState::default();
-        } else {
+        if !self.resizing {
             self.update_overlay(cursor);
+            return false;
         }
+        self.overlay = OverlayState::default();
+        if let (DragState::Docked { hwnd, slot, .. }, Some(r)) = (self.drag, window_rect)
+            && self.slots.contains_key(&slot)
+            && self.resize_box(slot, r)
+        {
+            self.relayout_except(Some(hwnd));
+            return true;
+        }
+        false
     }
 
     /// `window_rect` : rectangle VISIBLE de la fenetre en coordonnees ecran
@@ -376,17 +479,24 @@ impl<O: WindowOps> Controller<O> {
             DragState::Foreign { hwnd } | DragState::Docked { hwnd, .. } if hwnd != h => return,
             _ => {}
         }
-        let resize = drag != DragState::Idle && is_resize(self.drag_start, window_rect);
-        self.reset_drag();
+        // Un redimensionnement revenu a sa taille d'origine reste un redimensionnement.
+        let resize = drag != DragState::Idle
+            && (is_resize(self.drag_start, window_rect) || self.resize_edges.iter().any(|&e| e));
         if resize {
-            // Redimensionnement : jamais de dock/undock ; une fenetre dockee est recalee.
+            // Redimensionnement : jamais de dock/undock ; une fenetre dockee redimensionne
+            // sa boite (bords sur un separateur) puis est recalee dans son emplacement.
             if let DragState::Docked { slot, .. } = drag
                 && self.slots.contains_key(&slot)
             {
+                self.resize_box(slot, window_rect);
+                self.reset_drag();
                 self.relayout();
+            } else {
+                self.reset_drag();
             }
             return;
         }
+        self.reset_drag();
         match drag {
             DragState::Idle => {}
             DragState::Foreign { .. } => {
@@ -1599,5 +1709,133 @@ mod tests {
         assert!(!c.is_closing());
         c.begin_shutdown(Instant::now());
         assert!(c.is_closing());
+    }
+
+    // ---- redimensionnement par le bord d'une fenetre dockee = boite (VS) ------
+
+    /// Redimensionne `h` (rect visible ecran) de `origin` a `to`, deplacement puis fin.
+    fn edge_resize(c: &mut Controller<FakeOps>, h: Hwnd, to: Rect) {
+        let origin = c.ops.rect(h).unwrap();
+        c.on_drag_start(h, true, origin);
+        let cursor = to.center();
+        c.on_drag_move(cursor, Some(to));
+        c.on_drag_end(h, cursor, to);
+    }
+
+    /// Cote a cote : 10 a gauche, 11 a droite.
+    fn side_by_side() -> Controller<FakeOps> {
+        let (c, _) = two_groups();
+        let (a, b) = (c.ops.rect(10).unwrap(), c.ops.rect(11).unwrap());
+        assert!(a.x + a.w < b.x);
+        c
+    }
+
+    /// Empiles : 10 en haut, 11 en bas.
+    fn stacked() -> Controller<FakeOps> {
+        let mut c = ctl();
+        c.on_frame_changed(SCREEN, 1.0, false);
+        drop_on(&mut c, 10, DropTarget::Root);
+        drop_on(&mut c, 11, DropTarget::FrameEdge(Side::Bottom));
+        let (a, b) = (c.ops.rect(10).unwrap(), c.ops.rect(11).unwrap());
+        assert!(a.y + a.h < b.y);
+        c
+    }
+
+    #[test]
+    fn edge_resize_right_window_left_edge_moves_splitter() {
+        let mut c = side_by_side();
+        let (a, b) = (c.ops.rect(10).unwrap(), c.ops.rect(11).unwrap());
+        edge_resize(&mut c, 11, Rect::new(b.x - 50, b.y, b.w + 50, b.h));
+        assert_eq!(c.ops.rect(10), Some(Rect::new(a.x, a.y, a.w - 50, a.h)), "le voisin de gauche retrecit");
+        assert_eq!(c.ops.rect(11), Some(Rect::new(b.x - 50, b.y, b.w + 50, b.h)));
+        assert_eq!(c.slot_of(11).map(|_| c.ops.owner(11)), Some(Some(FRAME)));
+        assert_eq!(c.dragged(), None);
+    }
+
+    #[test]
+    fn edge_resize_left_window_right_edge_enlarges() {
+        let mut c = side_by_side();
+        let (a, b) = (c.ops.rect(10).unwrap(), c.ops.rect(11).unwrap());
+        edge_resize(&mut c, 10, Rect::new(a.x, a.y, a.w + 40, a.h));
+        assert_eq!(c.ops.rect(10), Some(Rect::new(a.x, a.y, a.w + 40, a.h)));
+        assert_eq!(c.ops.rect(11), Some(Rect::new(b.x + 40, b.y, b.w - 40, b.h)));
+    }
+
+    #[test]
+    fn edge_resize_stacked_bottom_edge() {
+        let mut c = stacked();
+        let (a, b) = (c.ops.rect(10).unwrap(), c.ops.rect(11).unwrap());
+        edge_resize(&mut c, 10, Rect::new(a.x, a.y, a.w, a.h + 30));
+        assert_eq!(c.ops.rect(10), Some(Rect::new(a.x, a.y, a.w, a.h + 30)));
+        assert_eq!(c.ops.rect(11), Some(Rect::new(b.x, b.y + 30, b.w, b.h - 30)));
+    }
+
+    #[test]
+    fn edge_resize_stacked_top_edge() {
+        let mut c = stacked();
+        let (a, b) = (c.ops.rect(10).unwrap(), c.ops.rect(11).unwrap());
+        // Le haut de la fenetre est sous la bande d'onglets : la bande suit.
+        edge_resize(&mut c, 11, Rect::new(b.x, b.y - 30, b.w, b.h + 30));
+        assert_eq!(c.ops.rect(10), Some(Rect::new(a.x, a.y, a.w, a.h - 30)));
+        assert_eq!(c.ops.rect(11), Some(Rect::new(b.x, b.y - 30, b.w, b.h + 30)));
+    }
+
+    #[test]
+    fn edge_resize_nested_moves_ancestor_splitter() {
+        // H[10, V[11, 12]] : le bord gauche de 11 est le separateur racine.
+        let mut c = side_by_side();
+        let g2 = group_of_hwnd(&c, 11);
+        drop_on(&mut c, 12, DropTarget::Group { group: g2, side: Some(Side::Bottom) });
+        let (a, b, d) = (c.ops.rect(10).unwrap(), c.ops.rect(11).unwrap(), c.ops.rect(12).unwrap());
+        assert_eq!(b.x, d.x);
+        edge_resize(&mut c, 11, Rect::new(b.x - 50, b.y, b.w + 50, b.h));
+        assert_eq!(c.ops.rect(10), Some(Rect::new(a.x, a.y, a.w - 50, a.h)));
+        assert_eq!(c.ops.rect(11), Some(Rect::new(b.x - 50, b.y, b.w + 50, b.h)));
+        assert_eq!(c.ops.rect(12), Some(Rect::new(d.x - 50, d.y, d.w + 50, d.h)));
+    }
+
+    #[test]
+    fn edge_resize_on_frame_border_snaps_back() {
+        let mut c = side_by_side();
+        let (a, b) = (c.ops.rect(10).unwrap(), c.ops.rect(11).unwrap());
+        // Bord gauche de 10 = bord du cadre : aucun separateur.
+        edge_resize(&mut c, 10, Rect::new(a.x - 50, a.y, a.w + 50, a.h));
+        assert_eq!(c.ops.rect(10), Some(a));
+        assert_eq!(c.ops.rect(11), Some(b));
+        assert!(c.slot_of(10).is_some());
+    }
+
+    #[test]
+    fn edge_resize_live_moves_neighbour_but_not_dragged_window() {
+        let mut c = side_by_side();
+        let (a, b) = (c.ops.rect(10).unwrap(), c.ops.rect(11).unwrap());
+        c.on_drag_start(11, true, b);
+        c.ops.log.clear();
+        let to = Rect::new(b.x - 50, b.y, b.w + 50, b.h);
+        // La fenetre est redimensionnee par le systeme (boucle modale), pas par nous.
+        c.ops.wins.get_mut(&11).unwrap().rect = Some(to);
+        c.on_drag_move(to.center(), Some(to));
+        assert_eq!(c.ops.rect(10), Some(Rect::new(a.x, a.y, a.w - 50, a.h)), "le voisin suit en direct");
+        assert!(!place_entries(&c).is_empty());
+        assert!(
+            place_entries(&c).iter().all(|l| !l.contains("11")),
+            "la fenetre redimensionnee n'est pas placee pendant la boucle: {:?}",
+            place_entries(&c)
+        );
+        c.on_drag_end(11, to.center(), to);
+        assert_eq!(c.ops.rect(11), Some(to));
+    }
+
+    #[test]
+    fn edge_resize_panel_inner_edge_resizes_panel() {
+        let (mut c, _) = panel_open();
+        let panel = c.computed().panel.unwrap();
+        assert_eq!(panel.side, Side::Left);
+        let w0 = panel.group.content.w;
+        let r = c.ops.rect(10).unwrap();
+        edge_resize(&mut c, 10, Rect::new(r.x, r.y, r.w - 60, r.h));
+        assert_eq!(c.computed().panel.unwrap().group.content.w, w0 - 60);
+        assert_eq!(c.ops.rect(10), Some(Rect::new(r.x, r.y, r.w - 60, r.h)));
+        assert_eq!(c.panel_window(), Some(10));
     }
 }

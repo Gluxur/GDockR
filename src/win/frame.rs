@@ -283,7 +283,10 @@ impl AppState {
             TrackEvent::Moved(h) => {
                 if self.ctl.dragged() == Some(h) {
                     // Current visible rect: lets the controller tell a resize from a move.
-                    self.ctl.on_drag_move(cursor_pos(), frame_bounds(h));
+                    // A docked window resized by its own edge resizes its box live.
+                    if self.ctl.on_drag_move(cursor_pos(), frame_bounds(h)) {
+                        invalidate(self.hwnd);
+                    }
                     self.refresh_overlay();
                 } else if self.ctl.slot_of(h).is_some() && unsafe { IsZoomed(to_hwnd(h)).as_bool() } {
                     // Docked window maximized by its own caption (no WinEvent for that).
@@ -338,7 +341,9 @@ impl AppState {
             self.finish_drag(h);
             return;
         }
-        self.ctl.on_drag_move(cursor_pos(), frame_bounds(h));
+        if self.ctl.on_drag_move(cursor_pos(), frame_bounds(h)) {
+            invalidate(self.hwnd);
+        }
         self.refresh_overlay();
     }
 

@@ -33,6 +33,12 @@
 //!   minimized frame), a journal naming it (with its real identity) is written, plus an
 //!   entry for a second test window with a WRONG pid (HWND-reuse case). Starting the app
 //!   must make Dummy ownerless + visible and leave the mismatching window untouched.
+//! Part R — box resize by a docked window's own edge: two Dummies docked side by side
+//!   (Root, then the right frame-edge guide). The 6 DIP splitter gap between them is
+//!   covered by the right Dummy's invisible resize border (WM_NCHITTEST = HTLEFT there),
+//!   so the user grabs the window, not the frame splitter. That border is dragged 80 px
+//!   to the left by SendInput: the left Dummy must shrink by ~80 px (box resized, VS
+//!   behaviour), the right one grow, both still docked; frame closed, journal empty.
 //! Parts whose docking drag cannot run (no caption reachable, e.g. locked session) are
 //! counted as SKIPPED and the run ends INCONCLUSIVE instead of ALL PASS.
 //! Part C — panic hook (only if target\debug\dockeverything.exe exists): the debug app is
@@ -533,6 +539,75 @@ fn part_e(exe: &PathBuf) {
     }
 }
 
+fn part_r(exe: &PathBuf) {
+    // ---------------- Part R: box resize by a docked window's own edge ----------------
+    println!("== Part R: resize a box by the docked window's own edge ==");
+    pump(500);
+    let (mut app, frame) = start_app(exe);
+    let left = launch_dummy();
+    let (root, _) = targets(frame);
+    let mut right = HWND::default();
+    if drag_to(left, root, false) {
+        check(owner(left) == frame, "R: left dummy docked (Root)");
+        right = launch_dummy();
+        let c = client_screen(frame);
+        let scale = unsafe { GetDpiForWindow(frame) } as f32 / 96.0;
+        let g = (32.0 * scale).round() as i32;
+        let inset = (8.0 * scale).round() as i32;
+        let edge = POINT { x: c.right - inset - g + g / 2, y: c.top + (c.bottom - c.top) / 2 };
+        if drag_to(right, edge, false) {
+            check(owner(right) == frame, "R: right dummy docked (right frame edge)");
+            raise(frame);
+            pump(300);
+            let (a0, b0) = (visible_rect(left), visible_rect(right));
+            println!("  before: left {} right {}", fmt_rect(&a0), fmt_rect(&b0));
+            check(a0.right < b0.left, "R: side by side with a splitter gap");
+            // Middle of the gap: who gets the mouse there?
+            let p = POINT { x: (a0.right + b0.left) / 2, y: (b0.top + b0.bottom) / 2 };
+            let (w, ht) = unsafe {
+                let w = WindowFromPoint(p);
+                let mut res = 0usize;
+                let lp = LPARAM(((p.y as u16 as isize) << 16) | (p.x as u16 as isize));
+                let _ = SendMessageTimeoutW(w, WM_NCHITTEST, WPARAM(0), lp, SMTO_ABORTIFHUNG, 500, Some(&mut res));
+                (w, res as u32)
+            };
+            println!("  gap point ({},{}): window {} hit {}", p.x, p.y, hx(w), ht);
+            if w == right && ht == HTLEFT {
+                println!("  (the gap is the right dummy's invisible HTLEFT border, as in the user report)");
+            }
+            let grab = if w == right && ht == HTLEFT { p } else { POINT { x: b0.left, y: p.y } };
+            println!("  drag the right dummy's left border from ({},{}) by -80", grab.x, grab.y);
+            drag(grab, -80, 0, 25, 15);
+            pump(600);
+            let (a1, b1) = (visible_rect(left), visible_rect(right));
+            println!("  after: left {} right {}", fmt_rect(&a1), fmt_rect(&b1));
+            let dl = (a0.right - a0.left) - (a1.right - a1.left);
+            check((dl - 80).abs() <= 4, &format!("R: left box shrank by ~80 px (got {dl})"));
+            check((b0.left - b1.left - 80).abs() <= 4, &format!("R: right box grew to the left by ~80 px (left edge moved {})", b0.left - b1.left));
+            check(b1.right == b0.right && a1.left == a0.left, "R: outer edges unchanged");
+            check(owner(left) == frame && owner(right) == frame, "R: both still docked");
+            shot(frame, "r-resized");
+            unsafe {
+                let _ = PostMessageW(Some(frame), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            check(
+                wait_until(12, || unsafe { !IsWindow(Some(left)).as_bool() && !IsWindow(Some(right)).as_bool() }),
+                "R: both dummies closed by the frame WM_CLOSE",
+            );
+            check(wait_until(12, || matches!(app.try_wait(), Ok(Some(_)))), "R: app exited");
+            check(journal_entries() == 0, "R: journal empty");
+        }
+    }
+    if !matches!(app.try_wait(), Ok(Some(_))) {
+        let _ = app.kill();
+    }
+    for (h, n) in [(left, "Dummy (R left)"), (right, "Dummy (R right)")] {
+        if !h.is_invalid() && unsafe { IsWindow(Some(h)).as_bool() } {
+            close(&App { name: n, hwnd: h });
+        }
+    }
+}
+
 fn main() {
     init_dpi();
     let exe = std::env::args()
@@ -544,11 +619,17 @@ fn main() {
         println!("ABORT: DockEveryThing is already running (not ours to touch)");
         std::process::exit(2);
     }
-    // SMOKE_ONLY=E: auto-hide part alone (quick iteration).
-    if std::env::var("SMOKE_ONLY").is_ok_and(|v| v == "E") {
-        part_e(&exe);
+    // SMOKE_ONLY=E / R: that part alone (quick iteration).
+    if let Ok(only) = std::env::var("SMOKE_ONLY")
+        && (only == "E" || only == "R")
+    {
+        if only == "E" {
+            part_e(&exe);
+        } else {
+            part_r(&exe);
+        }
         let fails = FAILS.load(Ordering::SeqCst);
-        println!("== part E: {} ==", if fails == 0 { "PASS" } else { "FAILURE(S)" });
+        println!("== part {only}: {} ==", if fails == 0 { "PASS" } else { "FAILURE(S)" });
         std::process::exit(if fails > 0 { 1 } else { 0 });
     }
 
@@ -682,6 +763,7 @@ fn main() {
     }
 
     part_e(&exe);
+    part_r(&exe);
 
     // ---------------- Part F: minimized frame + WM_CLOSE ----------------
     println!("== Part F: minimized frame + close ==");
