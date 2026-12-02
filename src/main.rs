@@ -4,5 +4,7 @@ mod config;
 mod geom;
 mod guides;
 mod layout;
+mod ops;
+mod safety;
 
 fn main() {}
