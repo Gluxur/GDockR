@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod candidate;
 mod config;
+mod framehit;
 mod geom;
 mod guides;
 mod layout;
