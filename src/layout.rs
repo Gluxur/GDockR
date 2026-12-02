@@ -718,8 +718,9 @@ impl Layout {
     }
 
     pub fn drag_splitter(&mut self, id: &SplitterId, pos_px: i32, client: Rect, m: &Metrics) {
+        // L'arbre vit dans `inner` (client moins les bandes auto-hide).
+        let mut rect = self.regions(client, m).1;
         let Some(mut node) = self.root.as_mut() else { return };
-        let mut rect = client;
         for &i in &id.path {
             match node {
                 Node::Split { orientation, children, ratios } => {
@@ -1019,6 +1020,28 @@ mod tests {
         assert_eq!(p.group.strip.w, (0.8f64 * 982.0).round() as i32);
         l.set_panel_extent(0, client, &M);
         assert_eq!(l.compute(client, &M).panel.unwrap().group.strip.w, 80);
+    }
+
+    #[test]
+    fn drag_splitter_uses_inner_region_with_left_band() {
+        let mut l = Layout::new();
+        l.dock(1, DropTarget::Root);
+        l.dock(2, DropTarget::Group { group: g(&l, 1), side: Some(Side::Right) });
+        l.dock(3, DropTarget::Group { group: g(&l, 2), side: Some(Side::Right) });
+        let client = Rect::new(0, 0, 1012, 800);
+        let g1 = g(&l, 1);
+        assert_eq!(l.unpin(g1, client, &M), Some(Side::Left));
+        let c = l.compute(client, &M);
+        assert_eq!(c.groups.len(), 2);
+        let id = c.splitters[0].id.clone();
+        l.drag_splitter(&id, 500, client, &M);
+        let c = l.compute(client, &M);
+        let left = c.groups.iter().find(|x| x.slots == vec![2]).unwrap();
+        assert_eq!(left.content.x + left.content.w, 500);
+        match l.root.as_ref().unwrap() {
+            Node::Split { ratios, .. } => assert!((ratios.iter().sum::<f32>() - 1.0).abs() < 1e-4),
+            _ => panic!("split attendu"),
+        }
     }
 
     #[test]

@@ -409,6 +409,11 @@ impl<O: WindowOps> Controller<O> {
                         let snap_back = matches!(target,
                             DropTarget::Group { group, side } if Some(group) == own && (side.is_none() || own_len == 1));
                         if !snap_back {
+                            // Fenetre du panneau re-dockee : le panneau se referme
+                            // (sinon un onglet frere y surgirait).
+                            if self.panel_window() == Some(h) {
+                                self.layout.close_panel();
+                            }
                             self.layout.dock(slot, target);
                         }
                         self.relayout();
@@ -425,6 +430,9 @@ impl<O: WindowOps> Controller<O> {
         };
         if dragging {
             self.reset_drag();
+        }
+        if self.panel_window() == Some(h) {
+            self.close_panel();
         }
         if let Some(slot) = self.by_hwnd.remove(&h) {
             // Onglet grise : le slot garde son titre.
@@ -1217,6 +1225,30 @@ mod tests {
         let restore = c.ops.log.iter().position(|l| l == "restore_if_minmax:10").unwrap();
         let place = c.ops.log.iter().position(|l| l.starts_with("place:")).unwrap();
         assert!(restore < place);
+    }
+
+    #[test]
+    fn destroyed_panel_window_closes_panel() {
+        let (mut c, _) = panel_open();
+        c.ops.kill(10);
+        c.on_destroyed(10);
+        assert_eq!(c.layout.open_panel_slot(), None);
+        assert!(c.computed().panel.is_none());
+    }
+
+    #[test]
+    fn redocking_panel_window_into_tree_closes_panel() {
+        let (mut c, g1) = two_groups();
+        // g1 = onglets 10 + 12 : apres le re-dock de 10, 12 ne doit pas surgir dans le panneau.
+        drop_on(&mut c, 12, DropTarget::Group { group: g1, side: None });
+        c.on_pin_clicked(g1);
+        c.on_band_tab(c.by_hwnd[&10]);
+        assert_eq!(c.panel_window(), Some(10));
+        let g2 = group_of_hwnd(&c, 11);
+        drop_on(&mut c, 10, DropTarget::Group { group: g2, side: None });
+        assert_eq!(group_of_hwnd(&c, 10), g2);
+        assert_eq!(c.layout.open_panel_slot(), None);
+        assert!(c.computed().panel.is_none());
     }
 
     #[test]
