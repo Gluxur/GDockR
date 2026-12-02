@@ -25,6 +25,67 @@ pub struct Overlay {
     /// Last state pushed (skip identical updates).
     last: Option<(OverlayState, Rect)>,
     shown: bool,
+    /// DIB kept for the duration of a drag (same size reused), freed on `hide`.
+    surface: Option<Surface>,
+}
+
+/// Memory DC with a selected top-down 32 bpp DIB section.
+struct Surface {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u32,
+    w: i32,
+    h: i32,
+}
+
+impl Surface {
+    fn new(w: i32, h: i32) -> Option<Surface> {
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                return None;
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h, // top-down
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = core::ptr::null_mut();
+            match CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(bmp) if !bits.is_null() => {
+                    let old = SelectObject(dc, bmp.into());
+                    Some(Surface { dc, bmp, old, bits: bits as *mut u32, w, h })
+                }
+                _ => {
+                    let _ = DeleteDC(dc);
+                    None
+                }
+            }
+        }
+    }
+
+    fn pixels(&mut self) -> &mut [u32] {
+        // SAFETY: the DIB section holds exactly w*h 32-bit pixels and lives as long as self.
+        unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w * self.h) as usize) }
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bmp.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
 }
 
 unsafe extern "system" fn overlay_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -50,10 +111,11 @@ impl Overlay {
             RegisterClassExW(&wc);
             let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
             let hwnd = CreateWindowExW(ex, class, w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(inst), None).ok()?;
-            Some(Overlay { hwnd, last: None, shown: false })
+            Some(Overlay { hwnd, last: None, shown: false, surface: None })
         }
     }
 
+    /// Hides the overlay and frees its DIB (nothing is held between drags).
     pub fn hide(&mut self) {
         if self.shown {
             unsafe {
@@ -62,6 +124,7 @@ impl Overlay {
             self.shown = false;
         }
         self.last = None;
+        self.surface = None;
     }
 
     /// `client_screen`: frame client rect in screen coords (the overlay covers it).
@@ -73,8 +136,35 @@ impl Overlay {
         if self.last.as_ref().is_some_and(|(s, r)| s == state && *r == client_screen) {
             return;
         }
-        let pixels = paint(state, client_screen);
-        self.push(&pixels, client_screen);
+        let (w, h) = (client_screen.w, client_screen.h);
+        if self.surface.as_ref().is_none_or(|s| s.w != w || s.h != h) {
+            self.surface = None; // free the old one first
+            self.surface = Surface::new(w, h);
+        }
+        let Some(surface) = &mut self.surface else { return };
+        paint_into(surface.pixels(), state, client_screen);
+        let dst = POINT { x: client_screen.x, y: client_screen.y };
+        let size = SIZE { cx: w, cy: h };
+        let src = POINT::default();
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        unsafe {
+            let _ = UpdateLayeredWindow(
+                self.hwnd,
+                None,
+                Some(&dst),
+                Some(&size),
+                Some(surface.dc),
+                Some(&src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+        }
         self.last = Some((state.clone(), client_screen));
         if !self.shown {
             unsafe {
@@ -83,81 +173,34 @@ impl Overlay {
             self.shown = true;
         }
     }
-
-    fn push(&self, pixels: &[u32], r: Rect) {
-        unsafe {
-            let screen = GetDC(None);
-            let mem = CreateCompatibleDC(Some(screen));
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: r.w,
-                    biHeight: -r.h, // top-down
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits: *mut core::ffi::c_void = core::ptr::null_mut();
-            if let Ok(dib) = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-                && !bits.is_null()
-            {
-                core::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u32, pixels.len());
-                let old = SelectObject(mem, dib.into());
-                let dst = POINT { x: r.x, y: r.y };
-                let size = SIZE { cx: r.w, cy: r.h };
-                let src = POINT::default();
-                let blend = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                };
-                let _ = UpdateLayeredWindow(
-                    self.hwnd,
-                    Some(screen),
-                    Some(&dst),
-                    Some(&size),
-                    Some(mem),
-                    Some(&src),
-                    COLORREF(0),
-                    Some(&blend),
-                    ULW_ALPHA,
-                );
-                SelectObject(mem, old);
-                let _ = DeleteObject(dib.into());
-            }
-            let _ = DeleteDC(mem);
-            ReleaseDC(None, screen);
-        }
-    }
 }
 
 impl Drop for Overlay {
     fn drop(&mut self) {
+        self.surface = None;
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
     }
 }
 
-/// Premultiplied BGRA pixels (`client_screen` sized, top-down) for an overlay state.
-pub fn paint(state: &OverlayState, client_screen: Rect) -> Vec<u32> {
+/// Paints an overlay state as premultiplied BGRA into `px` (`client_screen` sized,
+/// top-down), clearing it first.
+pub fn paint_into(px: &mut [u32], state: &OverlayState, client_screen: Rect) {
     let (w, h) = (client_screen.w, client_screen.h);
-    let mut px = vec![0u32; (w * h) as usize];
+    debug_assert_eq!(px.len(), (w * h) as usize);
+    px.fill(0);
+    let px = &mut *px;
     let local = |r: Rect| Rect::new(r.x - client_screen.x, r.y - client_screen.y, r.w, r.h);
     if let Some(p) = state.preview {
-        fill(&mut px, w, h, local(p), ACCENT, PREVIEW_ALPHA);
+        fill(px, w, h, local(p), ACCENT, PREVIEW_ALPHA);
     }
     for (i, g) in state.guides.iter().enumerate() {
         let a = if state.highlighted == Some(i) { HIGHLIGHT_ALPHA } else { GUIDE_ALPHA };
         let r = local(g.rect);
-        fill(&mut px, w, h, r, ACCENT, a);
-        outline(&mut px, w, h, r, BORDER, BORDER_ALPHA);
+        fill(px, w, h, r, ACCENT, a);
+        outline(px, w, h, r, BORDER, BORDER_ALPHA);
     }
-    px
 }
 
 /// Source-over a premultiplied colour on a rectangle (clipped).
@@ -200,6 +243,12 @@ mod tests {
     use super::*;
     use crate::guides::Guide;
     use crate::layout::DropTarget;
+
+    fn paint(state: &OverlayState, cs: Rect) -> Vec<u32> {
+        let mut px = vec![0xDEAD_BEEFu32; (cs.w * cs.h) as usize]; // stale content must be cleared
+        paint_into(&mut px, state, cs);
+        px
+    }
 
     fn at(px: &[u32], w: i32, x: i32, y: i32) -> u32 {
         px[(y * w + x) as usize]

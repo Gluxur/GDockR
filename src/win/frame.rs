@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
@@ -47,6 +47,8 @@ const DRAG_TICK_MS: u32 = 16;
 const SHUTDOWN_TICK_MS: u32 = 100;
 /// Deferred frame sync + repaint (posted when a sync was skipped by re-entrancy).
 const WM_RESYNC: u32 = WM_APP + 3;
+/// Deferred capture check (a `WM_CAPTURECHANGED` arrived re-entrantly and was skipped).
+const WM_CHECK_CAPTURE: u32 = WM_APP + 4;
 /// Tab drag starts beyond this distance (DIP) and only once the cursor leaves the strip.
 const TAB_DRAG_THRESHOLD: f32 = 6.0;
 
@@ -284,6 +286,10 @@ impl AppState {
         if self.ctl.is_closing() {
             return;
         }
+        // A tab drag left over (lost button-up / capture) must be ended, not overwritten.
+        if let Mouse::TabDrag { hwnd, .. } = std::mem::replace(&mut self.mouse, Mouse::Idle) {
+            self.finish_drag(hwnd);
+        }
         let computed = self.ctl.computed();
         self.mouse = match frame_hit(&computed, p, self.scale()) {
             FrameHit::TabClose(s) => Mouse::ClosePress(s),
@@ -365,10 +371,13 @@ impl AppState {
         }
     }
 
-    /// Capture taken away (not by our own ReleaseCapture: that re-enters and is skipped).
+    /// Capture taken away (Alt-Tab, focus steal...): every mouse state is reset; a tab
+    /// drag is ended where the cursor is. (Our own `ReleaseCapture` sets `Idle` first.)
     fn capture_lost(&mut self) {
-        if let Mouse::TabDrag { hwnd, .. } = std::mem::replace(&mut self.mouse, Mouse::Idle) {
-            self.finish_drag(hwnd);
+        match std::mem::replace(&mut self.mouse, Mouse::Idle) {
+            Mouse::TabDrag { hwnd, .. } => self.finish_drag(hwnd),
+            Mouse::Idle => {}
+            Mouse::ClosePress(_) | Mouse::TabPress { .. } | Mouse::Splitter { .. } => invalidate(self.hwnd),
         }
     }
 
@@ -493,7 +502,17 @@ impl AppState {
             WM_LBUTTONDOWN => self.mouse_down(lparam_point(lp)),
             WM_MOUSEMOVE => self.mouse_move(lparam_point(lp)),
             WM_LBUTTONUP => self.mouse_up(lparam_point(lp)),
-            WM_CAPTURECHANGED => self.capture_lost(),
+            WM_CAPTURECHANGED => {
+                // lParam = window gaining the capture (ourselves: nothing lost).
+                if lp.0 != self.hwnd.0 as isize {
+                    self.capture_lost();
+                }
+            }
+            WM_CHECK_CAPTURE => {
+                if unsafe { GetCapture() } != self.hwnd {
+                    self.capture_lost();
+                }
+            }
             WM_SETCURSOR => {
                 if (lp.0 & 0xFFFF) as u32 == HTCLIENT && self.set_cursor() {
                     return (Some(LRESULT(1)), After::None);
@@ -570,6 +589,11 @@ fn reentrant(h: HWND, msg: u32, wp: WPARAM) -> Option<LRESULT> {
         WM_CLOSE | WM_COMMAND => {
             post(h, msg, wp.0);
             Some(LRESULT(0))
+        }
+        WM_CAPTURECHANGED => {
+            // Re-checked once the state is free (GetCapture() may be ours again by then).
+            post(h, WM_CHECK_CAPTURE, 0);
+            None
         }
         WM_TIMER | WM_TRAY => Some(LRESULT(0)),
         _ => None,

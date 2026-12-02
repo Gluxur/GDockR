@@ -50,6 +50,34 @@ fn journal_entries() -> usize {
     v.get("entries").and_then(|e| e.as_object()).map_or(0, |o| o.len())
 }
 
+/// (private bytes, working set) in MB of a process, via GetProcessMemoryInfo
+/// (PROCESS_MEMORY_COUNTERS_EX: PrivateUsage / WorkingSetSize).
+fn memory_mb(pid: u32) -> Option<(f64, f64)> {
+    use windows::Win32::System::ProcessStatus::*;
+    use windows::Win32::System::Threading::*;
+    unsafe {
+        let hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+        let r = GetProcessMemoryInfo(hp, &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS, c.cb);
+        let _ = CloseHandle(hp);
+        r.ok()?;
+        let mb = |v: usize| v as f64 / (1024.0 * 1024.0);
+        Some((mb(c.PrivateUsage), mb(c.WorkingSetSize)))
+    }
+}
+
+fn report_memory(pid: u32, when: &str) {
+    match memory_mb(pid) {
+        Some((private, ws)) => {
+            println!("  MEM {when}: private bytes {private:.1} MB, working set {ws:.1} MB");
+            if private > 30.0 {
+                println!("  WARN private bytes above the 30 MB budget ({when})");
+            }
+        }
+        None => println!("  MEM {when}: unavailable"),
+    }
+}
+
 fn find_frame(pid: u32) -> Option<HWND> {
     top_windows().into_iter().find(|&h| class_name(h) == "DockEveryThingFrame" && pid_of(h) == pid)
 }
@@ -239,9 +267,14 @@ fn main() {
     // ---------------- Part A: dock + clean shutdown ----------------
     println!("== Part A: dock + shutdown ==");
     let (mut app, frame) = start_app(&exe);
+    pump(2000);
+    report_memory(app.id(), "idle, nothing docked");
     let notepad = launch_notepad();
     let testw = create_test_window();
     if dock_both(frame, notepad, testw) {
+        report_memory(app.id(), "right after the 2 docking drags");
+        pump(3000);
+        report_memory(app.id(), "idle, 2 docked windows");
         unsafe {
             let _ = PostMessageW(Some(frame), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
