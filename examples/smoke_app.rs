@@ -14,6 +14,19 @@
 //! Part D — tab drag out of the strip (frame mouse capture path): Notepad's tab
 //!   (inactive) is pressed and dragged off the frame's strip and dropped away from any
 //!   guide: Notepad must be undocked (ownerless, visible), the test window stays docked.
+//! Part F — minimized frame + close: Notepad and a STUBBORN test window (ignores
+//!   WM_CLOSE) are docked, the frame is minimized (its owned windows are then hidden by
+//!   the system), then WM_CLOSE is posted to the frame: within 12 s Notepad must be closed
+//!   or visible, the stubborn window must be released ownerless AND visible, journal empty.
+//! Part G — minimized frame + kill: same docking, frame minimized, taskkill /F, restart:
+//!   both windows ownerless and visible (never alive-and-invisible), journal empty.
+//! Part H — startup rescue without any input (runs even on a locked session): Notepad
+//!   is given a minimized owner window of THIS process (so the system hides it, as with a
+//!   minimized frame), a journal naming it (with its real identity) is written, plus an
+//!   entry for a second test window with a WRONG pid (HWND-reuse case). Starting the app
+//!   must make Notepad ownerless + visible and leave the mismatching window untouched.
+//! Parts whose docking drag cannot run (no caption reachable, e.g. locked session) are
+//! counted as SKIPPED and the run ends INCONCLUSIVE instead of ALL PASS.
 //! Part C — panic hook (only if target\debug\dockeverything.exe exists): the debug app is
 //!   started with `--panic-test`, both windows are docked, then the "Panic test" tray
 //!   command (WM_COMMAND 3) is posted: the panic hook must release both windows.
@@ -35,6 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
 static FAILS: AtomicU32 = AtomicU32::new(0);
+static SKIPS: AtomicU32 = AtomicU32::new(0);
 
 fn check(ok: bool, what: &str) {
     println!("  [{}] {what}", if ok { "PASS" } else { "FAIL" });
@@ -75,6 +89,19 @@ fn report_memory(pid: u32, when: &str) {
             }
         }
         None => println!("  MEM {when}: unavailable"),
+    }
+}
+
+/// Process creation time (FILETIME as u64) as the app records it, 0 if unreadable.
+fn process_created(pid: u32) -> u64 {
+    use windows::Win32::System::Threading::*;
+    unsafe {
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return 0 };
+        let (mut c, mut e, mut k, mut u) = Default::default();
+        let ok = GetProcessTimes(p, &mut c, &mut e, &mut k, &mut u).is_ok();
+        let _ = CloseHandle(p);
+        let c: FILETIME = c;
+        if ok { ((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64 } else { 0 }
     }
 }
 
@@ -143,7 +170,8 @@ fn targets(frame: HWND) -> (POINT, POINT) {
 /// Caption drag of `h` so that the cursor is released at `to`.
 fn drag_to(h: HWND, to: POINT, threaded: bool) -> bool {
     let Some((from, _)) = caption_point(h) else {
-        println!("  no HTCAPTION point found for {}", hx(h));
+        println!("  no HTCAPTION point found for {} -> part SKIPPED", hx(h));
+        SKIPS.fetch_add(1, Ordering::SeqCst);
         return false;
     };
     println!("  drag {} from ({},{}) to ({},{})", hx(h), from.x, from.y, to.x, to.y);
@@ -160,6 +188,56 @@ fn drag_to(h: HWND, to: POINT, threaded: bool) -> bool {
 
 unsafe extern "system" fn test_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe { DefWindowProcW(h, msg, wp, lp) }
+}
+
+/// Refuses WM_CLOSE (like an app whose "save?" prompt is never answered).
+unsafe extern "system" fn stubborn_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_CLOSE {
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(h, msg, wp, lp) }
+}
+
+fn create_stubborn_window() -> HWND {
+    unsafe {
+        let inst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(stubborn_proc),
+            hInstance: inst,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH((windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 + 1) as isize as *mut _),
+            lpszClassName: w!("SmokeStubborn"),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let wa = work_area();
+        let h = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("SmokeStubborn"),
+            w!("Smoke stubborn window"),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            wa.right - 620,
+            wa.top + 40,
+            560,
+            400,
+            None,
+            None,
+            Some(inst),
+            None,
+        )
+        .unwrap();
+        pump(400);
+        h
+    }
+}
+
+fn minimize_frame(frame: HWND) {
+    unsafe {
+        let _ = ShowWindow(frame, SW_MINIMIZE);
+    }
+    pump(800);
+    println!("  frame minimized: iconic={}", unsafe { IsIconic(frame).as_bool() });
 }
 
 fn create_test_window() -> HWND {
@@ -393,6 +471,132 @@ fn main() {
         }
     }
 
+    // ---------------- Part F: minimized frame + WM_CLOSE ----------------
+    println!("== Part F: minimized frame + close ==");
+    pump(500);
+    let (mut app, frame) = start_app(&exe);
+    let notepad = launch_notepad();
+    let stub = create_stubborn_window();
+    if dock_both(frame, notepad, stub) {
+        minimize_frame(frame);
+        println!("  while minimized: notepad visible={} stubborn visible={}", visible(notepad), visible(stub));
+        unsafe {
+            let _ = PostMessageW(Some(frame), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        let t0 = Instant::now();
+        let exited = wait_until(14, || matches!(app.try_wait(), Ok(Some(_))));
+        check(exited, &format!("F: app exited ({} ms)", t0.elapsed().as_millis()));
+        pump(500);
+        let np_alive = unsafe { IsWindow(Some(notepad)).as_bool() };
+        check(!np_alive || visible(notepad), &format!("F: notepad closed or visible (alive={np_alive}, visible={})", visible(notepad)));
+        check(unsafe { IsWindow(Some(stub)).as_bool() }, "F: stubborn window survived WM_CLOSE");
+        check(owner(stub).is_invalid() && visible(stub), &format!("F: stubborn released ownerless+visible (owner {}, visible {})", hx(owner(stub)), visible(stub)));
+        check(journal_entries() == 0, "F: journal empty");
+    }
+    if !matches!(app.try_wait(), Ok(Some(_))) {
+        let _ = app.kill();
+    }
+    unsafe {
+        if IsWindow(Some(notepad)).as_bool() {
+            close(&App { name: "Notepad (F)", hwnd: notepad });
+        }
+        if IsWindow(Some(stub)).as_bool() {
+            let _ = DestroyWindow(stub);
+        }
+    }
+
+    // ---------------- Part G: minimized frame + kill + restart ----------------
+    println!("== Part G: minimized frame + taskkill + restart ==");
+    pump(500);
+    let (app, frame) = start_app(&exe);
+    let notepad = launch_notepad();
+    let testw = create_test_window();
+    let mut app = app;
+    if dock_both(frame, notepad, testw) {
+        minimize_frame(frame);
+        let out = Command::new("taskkill").args(["/F", "/PID", &app.id().to_string()]).output().unwrap();
+        println!("  taskkill: {}", String::from_utf8_lossy(&out.stdout).trim());
+        let _ = wait_until(5, || matches!(app.try_wait(), Ok(Some(_))));
+        pump(500);
+        println!(
+            "  after kill: notepad alive={} visible={} | test window alive={} visible={}",
+            unsafe { IsWindow(Some(notepad)).as_bool() },
+            visible(notepad),
+            unsafe { IsWindow(Some(testw)).as_bool() },
+            visible(testw)
+        );
+        check(journal_entries() == 2, "G: journal still holds 2 entries after the kill");
+        let (mut app2, frame2) = start_app(&exe);
+        pump(800);
+        check(owner(notepad).is_invalid() && visible(notepad), &format!("G: notepad ownerless+visible after rescue (owner {}, visible {})", hx(owner(notepad)), visible(notepad)));
+        check(owner(testw).is_invalid() && visible(testw), &format!("G: test window ownerless+visible after rescue (owner {}, visible {})", hx(owner(testw)), visible(testw)));
+        check(journal_entries() == 0, "G: journal empty after the rescue");
+        unsafe {
+            let _ = PostMessageW(Some(frame2), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        check(wait_until(5, || matches!(app2.try_wait(), Ok(Some(_)))), "G: restarted app exits on WM_CLOSE");
+    }
+    if !matches!(app.try_wait(), Ok(Some(_))) {
+        let _ = app.kill();
+    }
+    unsafe {
+        if IsWindow(Some(notepad)).as_bool() {
+            close(&App { name: "Notepad (G)", hwnd: notepad });
+        }
+        if IsWindow(Some(testw)).as_bool() {
+            let _ = DestroyWindow(testw);
+        }
+    }
+
+    // ---------------- Part H: rescue of an owner-hidden window, identity check ----------------
+    println!("== Part H: startup rescue (owner minimized, identity check) ==");
+    pump(500);
+    let notepad = launch_notepad();
+    let fake_frame = create_test_window();
+    let other = create_test_window();
+    unsafe {
+        SetWindowLongPtrW(notepad, GWLP_HWNDPARENT, fake_frame.0 as isize);
+        SetWindowLongPtrW(other, GWLP_HWNDPARENT, fake_frame.0 as isize);
+        let _ = ShowWindow(fake_frame, SW_MINIMIZE);
+    }
+    pump(800);
+    check(!visible(notepad), "H: precondition: notepad hidden by its minimized owner");
+    let np_pid = pid_of(notepad);
+    let entries = serde_json::json!({
+        (notepad.0 as isize).to_string(): {
+            "original_owner": null, "hidden_by_us": false, "tool_window_added": false,
+            "identity": { "pid": np_pid, "class": class_name(notepad), "created": process_created(np_pid) }
+        },
+        (other.0 as isize).to_string(): {
+            "original_owner": null, "hidden_by_us": false, "tool_window_added": false,
+            "identity": { "pid": std::process::id() + 1, "class": "SmokeTestTarget", "created": 0 }
+        }
+    });
+    let jp = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("DockEveryThing").join("state.json");
+    std::fs::create_dir_all(jp.parent().unwrap()).unwrap();
+    std::fs::write(&jp, serde_json::to_string_pretty(&serde_json::json!({ "entries": entries })).unwrap()).unwrap();
+    check(journal_entries() == 2, "H: journal written with 2 entries");
+    let (mut app, frame) = start_app(&exe);
+    pump(800);
+    check(owner(notepad).is_invalid() && visible(notepad), &format!("H: notepad ownerless+visible after rescue (owner {}, visible {})", hx(owner(notepad)), visible(notepad)));
+    check(owner(other) == fake_frame, "H: identity mismatch -> other window untouched (still owned)");
+    check(journal_entries() == 0, "H: journal empty after the rescue");
+    unsafe {
+        let _ = PostMessageW(Some(frame), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    check(wait_until(5, || matches!(app.try_wait(), Ok(Some(_)))), "H: app exits on WM_CLOSE");
+    if !matches!(app.try_wait(), Ok(Some(_))) {
+        let _ = app.kill();
+    }
+    unsafe {
+        if IsWindow(Some(notepad)).as_bool() {
+            SetWindowLongPtrW(notepad, GWLP_HWNDPARENT, 0);
+            close(&App { name: "Notepad (H)", hwnd: notepad });
+        }
+        let _ = DestroyWindow(other);
+        let _ = DestroyWindow(fake_frame);
+    }
+
     // ---------------- Part C: panic hook rescue (debug build) ----------------
     let debug_exe = PathBuf::from(r"target\debug\dockeverything.exe");
     if debug_exe.exists() {
@@ -427,6 +631,12 @@ fn main() {
     }
 
     let fails = FAILS.load(Ordering::SeqCst);
-    println!("== {} ==", if fails == 0 { "ALL PASS".to_string() } else { format!("{fails} FAILURE(S)") });
-    std::process::exit(if fails == 0 { 0 } else { 1 });
+    let skips = SKIPS.load(Ordering::SeqCst);
+    let verdict = match (fails, skips) {
+        (0, 0) => "ALL PASS".to_string(),
+        (0, n) => format!("INCONCLUSIVE ({n} part(s) skipped, no failure)"),
+        (f, _) => format!("{f} FAILURE(S)"),
+    };
+    println!("== {verdict} ==");
+    std::process::exit(if fails > 0 { 1 } else if skips > 0 { 3 } else { 0 });
 }
