@@ -14,11 +14,12 @@ mod win;
 use std::path::Path;
 
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 use crate::config::HIDE_MODE;
-use crate::safety::{Journal, journal_path};
+use crate::safety::{Journal, journal_path, legacy_journal_path, rescue_legacy_journal};
 use crate::win::ops_win32::Win32Ops;
 
 /// Restores every window recorded in the on-disk journal (previous crash, or a panic
@@ -34,15 +35,41 @@ fn rescue(path: &Path) {
     let _ = j.save(path);
 }
 
+/// Creates (and owns) the named mutex; `false` if it already existed.
+/// The handle is deliberately leaked: the mutex lives as long as the process.
+fn claim_mutex(name: PCWSTR) -> bool {
+    let _handle = unsafe { CreateMutexW(None, true, name) };
+    let err = unsafe { GetLastError() };
+    err != ERROR_ALREADY_EXISTS
+}
+
+/// Startup rescue of a journal left by a pre-rename ("DockEveryThing") build.
+fn rescue_legacy() {
+    let ops = &mut Win32Ops::new(0, HIDE_MODE);
+    if let Err(e) = rescue_legacy_journal(&legacy_journal_path(), ops) {
+        let msg = format!("GDockR: legacy journal rescue failed: {e}\n\0");
+        let wide: Vec<u16> = msg.encode_utf16().collect();
+        unsafe { OutputDebugStringW(PCWSTR(wide.as_ptr())) };
+    }
+}
+
 fn main() {
     // Single instance: a second instance would "rescue" the windows docked in the first.
-    let _instance = unsafe { CreateMutexW(None, true, w!(r"Local\DockEveryThing.SingleInstance")) };
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+    // Both names are held: the pre-rename name too, so that an old "DockEveryThing"
+    // build and this one can never run at the same time (they would fight over the
+    // same windows, and we would "rescue" the old instance's live journal).
+    if !claim_mutex(w!(r"Local\GDockR.SingleInstance")) {
+        win::frame::activate_existing();
+        return;
+    }
+    if !claim_mutex(w!(r"Local\DockEveryThing.SingleInstance")) {
         win::frame::activate_existing();
         return;
     }
 
-    // (1) Startup rescue, BEFORE the Controller (which loads the journal) exists.
+    // (1) Startup rescue, BEFORE the Controller (which loads the journal) exists:
+    // first a journal left by a pre-rename build, then ours.
+    rescue_legacy();
     rescue(&journal_path());
 
     // (2) Panic hook: the journal on disk is always a superset of what we changed.

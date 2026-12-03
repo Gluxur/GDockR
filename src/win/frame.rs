@@ -910,7 +910,9 @@ pub fn run(panic_test: bool) -> i32 {
 /// Brings an already running instance's frame to the foreground (single instance).
 pub fn activate_existing() {
     unsafe {
-        if let Ok(h) = FindWindowW(CLASS, None) {
+        // Frame class of the pre-rename ("DockEveryThing") builds, see main.rs.
+        let found = FindWindowW(CLASS, None).or_else(|_| FindWindowW(w!("DockEveryThingFrame"), None));
+        if let Ok(h) = found {
             if IsIconic(h).as_bool() {
                 let _ = ShowWindow(h, SW_RESTORE);
             }

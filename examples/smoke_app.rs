@@ -72,7 +72,7 @@ fn check(ok: bool, what: &str) {
 }
 
 fn journal_entries() -> usize {
-    let p = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("DockEveryThing").join("state.json");
+    let p = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("GDockR").join("state.json");
     let Ok(s) = std::fs::read_to_string(&p) else { return 0 };
     let v: serde_json::Value = serde_json::from_str(&s).unwrap_or_default();
     v.get("entries").and_then(|e| e.as_object()).map_or(0, |o| o.len())
@@ -874,7 +874,7 @@ fn main() {
             "identity": { "pid": std::process::id() + 1, "class": "SmokeTestTarget", "created": 0 }
         }
     });
-    let jp = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("DockEveryThing").join("state.json");
+    let jp = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("GDockR").join("state.json");
     std::fs::create_dir_all(jp.parent().unwrap()).unwrap();
     std::fs::write(&jp, serde_json::to_string_pretty(&serde_json::json!({ "entries": entries })).unwrap()).unwrap();
     check(journal_entries() == 2, "H: journal written with 2 entries");

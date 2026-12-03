@@ -120,12 +120,74 @@ impl Journal {
     }
 }
 
-/// %LOCALAPPDATA%\DockEveryThing\state.json (repli : repertoire courant).
-pub fn journal_path() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
+/// Data folder name under %LOCALAPPDATA%.
+pub const APP_DIR: &str = "GDockR";
+/// Data folder of the builds released as "DockEveryThing" (before the rename).
+pub const LEGACY_APP_DIR: &str = "DockEveryThing";
+const JOURNAL_FILE: &str = "state.json";
+
+/// `<base>\GDockR\state.json`.
+pub fn journal_path_in(base: &Path) -> PathBuf {
+    base.join(APP_DIR).join(JOURNAL_FILE)
+}
+
+/// `<base>\DockEveryThing\state.json`: journal written by pre-rename builds.
+pub fn legacy_journal_path_in(base: &Path) -> PathBuf {
+    base.join(LEGACY_APP_DIR).join(JOURNAL_FILE)
+}
+
+/// %LOCALAPPDATA% (repli : repertoire courant).
+fn local_app_data() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("DockEveryThing").join("state.json")
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// %LOCALAPPDATA%\GDockR\state.json.
+pub fn journal_path() -> PathBuf {
+    journal_path_in(&local_app_data())
+}
+
+/// %LOCALAPPDATA%\DockEveryThing\state.json.
+pub fn legacy_journal_path() -> PathBuf {
+    legacy_journal_path_in(&local_app_data())
+}
+
+/// Result of [`rescue_legacy_journal`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum LegacyRescue {
+    /// No journal at the old path: nothing to do.
+    Absent,
+    /// Every entry was rescued, the emptied journal saved, then the old file deleted.
+    Migrated,
+}
+
+/// Startup rescue of a journal left by a pre-rename ("DockEveryThing") build that
+/// crashed or was killed: the windows it hid / re-owned are restored exactly like
+/// with the current journal.
+///
+/// The old file is deleted only AFTER the rescue and a successful save of the emptied
+/// journal, so a failure at any step leaves a journal on disk that is either complete
+/// or already empty (never a lost window). An unreadable or corrupt file is kept as is
+/// and reported as an error (the old builds treated it as empty too).
+///
+/// Must only run once the single-instance check has ruled out a live old instance
+/// (its journal would describe windows it is still managing).
+pub fn rescue_legacy_journal(legacy: &Path, ops: &mut dyn WindowOps) -> io::Result<LegacyRescue> {
+    let text = match std::fs::read_to_string(legacy) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(LegacyRescue::Absent),
+        Err(e) => return Err(e),
+    };
+    let mut j: Journal = serde_json::from_str(&text).map_err(io::Error::other)?;
+    j.rescue_all(ops);
+    j.save(legacy)?;
+    std::fs::remove_file(legacy)?;
+    if let Some(dir) = legacy.parent() {
+        // Only succeeds if empty: anything else the old build left there is kept.
+        let _ = std::fs::remove_dir(dir);
+    }
+    Ok(LegacyRescue::Migrated)
 }
 
 #[cfg(test)]
@@ -277,6 +339,87 @@ mod tests {
         assert_eq!(j.entries[&10].identity, None);
         assert!(j.entries[&10].hidden_by_us);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journal_paths_new_and_legacy() {
+        let base = Path::new(r"C:\base");
+        assert_eq!(journal_path_in(base), Path::new(r"C:\base\GDockR\state.json"));
+        assert_eq!(legacy_journal_path_in(base), Path::new(r"C:\base\DockEveryThing\state.json"));
+    }
+
+    fn tmp_base(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("gdockr_legacy_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn legacy_absent_is_noop() {
+        let base = tmp_base("absent");
+        let mut ops = FakeOps::new();
+        ops.add_window(10);
+        let r = rescue_legacy_journal(&legacy_journal_path_in(&base), &mut ops).unwrap();
+        assert_eq!(r, LegacyRescue::Absent);
+        assert!(ops.log.is_empty());
+        assert!(!base.exists());
+    }
+
+    #[test]
+    fn legacy_journal_rescued_then_deleted() {
+        let base = tmp_base("migrate");
+        let legacy = legacy_journal_path_in(&base);
+        let current = journal_path_in(&base);
+        let mut ops = FakeOps::new();
+        ops.add_window(10);
+        let mut old = Journal::default();
+        old.record(10, None, fid());
+        old.set_hidden(10, true);
+        old.save(&legacy).unwrap();
+        // Old build crashed: window hidden and owned by its dead frame.
+        ops.set_owner(10, Some(1)).unwrap();
+        ops.set_visible(10, false);
+        // The current journal is independent and must stay untouched.
+        let mut cur = Journal::default();
+        cur.record(20, Some(3), fid());
+        cur.save(&current).unwrap();
+
+        let r = rescue_legacy_journal(&legacy, &mut ops).unwrap();
+        assert_eq!(r, LegacyRescue::Migrated);
+        assert_eq!(ops.owner(10), None);
+        assert!(ops.visible(10));
+        assert!(!legacy.exists(), "old journal deleted after rescue");
+        assert!(!legacy.parent().unwrap().exists(), "empty old folder removed");
+        assert_eq!(Journal::load(&current), cur);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_folder_with_other_files_is_kept() {
+        let base = tmp_base("keepdir");
+        let legacy = legacy_journal_path_in(&base);
+        Journal::default().save(&legacy).unwrap();
+        let other = legacy.parent().unwrap().join("layouts.json");
+        std::fs::write(&other, "{}").unwrap();
+        let mut ops = FakeOps::new();
+        assert_eq!(rescue_legacy_journal(&legacy, &mut ops).unwrap(), LegacyRescue::Migrated);
+        assert!(!legacy.exists());
+        assert!(other.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn corrupt_legacy_journal_is_kept_and_untouched() {
+        let base = tmp_base("corrupt");
+        let legacy = legacy_journal_path_in(&base);
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, "garbage").unwrap();
+        let mut ops = FakeOps::new();
+        ops.add_window(10);
+        assert!(rescue_legacy_journal(&legacy, &mut ops).is_err());
+        assert!(legacy.exists(), "unreadable journal never deleted");
+        assert!(ops.log.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
