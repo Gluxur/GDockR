@@ -1,0 +1,2 @@
+// Resource #1 = app icon, loaded by win::tray::app_icon().
+1 ICON "gdockr.ico"
