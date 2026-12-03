@@ -49,8 +49,13 @@ pub fn window_rect(h: Hwnd) -> Option<Rect> {
 pub fn frame_bounds(h: Hwnd) -> Option<Rect> {
     let mut r = RECT::default();
     let ok = unsafe {
-        DwmGetWindowAttribute(hwnd(h), DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as *mut _, size_of::<RECT>() as u32)
-            .is_ok()
+        DwmGetWindowAttribute(
+            hwnd(h),
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut _ as *mut _,
+            size_of::<RECT>() as u32,
+        )
+        .is_ok()
     };
     if ok { Some(to_rect(r)) } else { window_rect(h) }
 }

@@ -100,7 +100,15 @@ fn main() {
             let _ = ShowWindowAsync(target, SW_SHOWNA);
         });
         timed("SetWindowPos(SWP_ASYNCWINDOWPOS)", || {
-            let _ = SetWindowPos(target, None, 150, 150, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+            let _ = SetWindowPos(
+                target,
+                None,
+                150,
+                150,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            );
         });
         timed("IsWindowVisible + IsIconic + IsZoomed + GetClassNameW", || {
             let _ = IsWindowVisible(target);

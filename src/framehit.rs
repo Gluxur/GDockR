@@ -109,11 +109,7 @@ pub fn band_tab_rects(b: &BandGeom, scale: f32) -> Vec<(SlotId, Rect)> {
         .enumerate()
         .map(|(i, id)| {
             let off = l * i as i32;
-            let rect = if horizontal {
-                Rect::new(r.x + off, r.y, l, r.h)
-            } else {
-                Rect::new(r.x, r.y + off, r.w, l)
-            };
+            let rect = if horizontal { Rect::new(r.x + off, r.y, l, r.h) } else { Rect::new(r.x, r.y + off, r.w, l) };
             (id, rect)
         })
         .collect()
@@ -156,7 +152,7 @@ pub fn panel_hit(p: &PanelGeom, pt: Point, scale: f32) -> PanelHit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{Orientation, SplitterGeom, Side, BandGeom, PanelGeom};
+    use crate::layout::{BandGeom, Orientation, PanelGeom, Side, SplitterGeom};
 
     fn group(strip_w: i32, slots: Vec<SlotId>) -> GroupGeom {
         GroupGeom {
@@ -239,10 +235,7 @@ mod tests {
     #[test]
     fn band_tabs_vertical_on_left() {
         let b = band(Side::Left, Rect::new(0, 0, 24, 800), vec![1, 2]);
-        assert_eq!(
-            band_tab_rects(&b, 1.0),
-            vec![(1, Rect::new(0, 0, 24, 160)), (2, Rect::new(0, 160, 24, 160))]
-        );
+        assert_eq!(band_tab_rects(&b, 1.0), vec![(1, Rect::new(0, 0, 24, 160)), (2, Rect::new(0, 160, 24, 160))]);
     }
 
     #[test]

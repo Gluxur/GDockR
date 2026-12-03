@@ -85,7 +85,8 @@ fn memory_mb(pid: u32) -> Option<(f64, f64)> {
     use windows::Win32::System::Threading::*;
     unsafe {
         let hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+        let mut c =
+            PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
         let r = GetProcessMemoryInfo(hp, &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS, c.cb);
         let _ = CloseHandle(hp);
         r.ok()?;
@@ -220,7 +221,9 @@ fn create_stubborn_window() -> HWND {
             lpfnWndProc: Some(stubborn_proc),
             hInstance: inst,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH((windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 + 1) as isize as *mut _),
+            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(
+                (windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 + 1) as isize as *mut _,
+            ),
             lpszClassName: w!("SmokeStubborn"),
             ..Default::default()
         };
@@ -262,7 +265,9 @@ fn create_test_window() -> HWND {
             lpfnWndProc: Some(test_proc),
             hInstance: inst,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH((windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 + 1) as isize as *mut _),
+            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(
+                (windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 + 1) as isize as *mut _,
+            ),
             lpszClassName: w!("SmokeTestTarget"),
             ..Default::default()
         };
@@ -333,7 +338,10 @@ fn dock_both(frame: HWND, dummy: HWND, testw: HWND) -> bool {
     check(owner(dummy) == frame, "dummy owned by the frame after Root drop");
     let client = client_screen(frame);
     let vr = visible_rect(dummy);
-    check(inside(&vr, &client, 2), &format!("dummy visible rect {} inside frame client {}", fmt_rect(&vr), fmt_rect(&client)));
+    check(
+        inside(&vr, &client, 2),
+        &format!("dummy visible rect {} inside frame client {}", fmt_rect(&vr), fmt_rect(&client)),
+    );
     if !drag_to(testw, group, true) {
         return false;
     }
@@ -341,7 +349,13 @@ fn dock_both(frame: HWND, dummy: HWND, testw: HWND) -> bool {
     unsafe {
         let _ = GetCursorPos(&mut cur);
     }
-    println!("  after drag: test window rect {} owner {} (cursor now {},{})", fmt_rect(&visible_rect(testw)), hx(owner(testw)), cur.x, cur.y);
+    println!(
+        "  after drag: test window rect {} owner {} (cursor now {},{})",
+        fmt_rect(&visible_rect(testw)),
+        hx(owner(testw)),
+        cur.x,
+        cur.y
+    );
     check(owner(testw) == frame, "test window owned by the frame after centre drop (tab)");
     check(visible(testw) && !visible(dummy), "test window = active tab (visible), dummy = hidden tab");
     check(inside(&visible_rect(testw), &client, 2), "test window inside frame client");
@@ -370,7 +384,10 @@ fn autohide_geom(frame: HWND) -> AutoHideGeom {
     let px = |v: f32| (v * scale).round() as i32;
     let (cw, ch) = (c.right - c.left, c.bottom - c.top);
     let (strip, pin, margin, band, tab_len, grip) = (px(30.0), px(16.0), px(4.0), px(24.0), px(160.0), px(6.0));
-    let pin_in = |x: i32, y: i32, w: i32| POINT { x: c.left + x + w - margin - pin + pin / 2, y: c.top + y + (strip - pin) / 2 + pin / 2 };
+    let pin_in = |x: i32, y: i32, w: i32| POINT {
+        x: c.left + x + w - margin - pin + pin / 2,
+        y: c.top + y + (strip - pin) / 2 + pin / 2,
+    };
     // Nearest edge of the group (it fills the client), as `layout::nearest_side`:
     // normalized distances from the integer centre, ties -> Left, Right, Top, Bottom.
     let (cx, cy) = (cw / 2, ch / 2);
@@ -410,7 +427,12 @@ fn autohide_geom(frame: HWND) -> AutoHideGeom {
         side,
         tree_pin: pin_in(0, 0, cw),
         band_tab: POINT { x: c.left + band_tab.0, y: c.top + band_tab.1 },
-        panel_content: RECT { left: c.left + rx, top: c.top + ry + sh, right: c.left + rx + rw, bottom: c.top + ry + rh },
+        panel_content: RECT {
+            left: c.left + rx,
+            top: c.top + ry + sh,
+            right: c.left + rx + rw,
+            bottom: c.top + ry + rh,
+        },
         panel_pin: pin_in(rx, ry, rw),
         elsewhere: POINT { x: c.left + elsewhere.0, y: c.top + elsewhere.1 },
     }
@@ -504,7 +526,10 @@ fn part_e(exe: &PathBuf) {
         unsafe {
             let _ = SetCursorPos(saved.x, saved.y);
         }
-        check(!early && opened, &format!("E: hover on the band tab opens the panel after the delay (at 150 ms: {early})"));
+        check(
+            !early && opened,
+            &format!("E: hover on the band tab opens the panel after the delay (at 150 ms: {early})"),
+        );
         click(g.elsewhere);
         check(wait_until(3, || !visible(dummy)), "E: click elsewhere closes the hover-opened panel");
         click(g.band_tab);
@@ -523,9 +548,15 @@ fn part_e(exe: &PathBuf) {
         let client = client_screen(frame);
         let docked = wait_until(3, || {
             let vr = visible_rect(dummy);
-            visible(dummy) && owner(dummy) == frame && inside(&vr, &client, 2) && vr.right - vr.left > (client.right - client.left) * 9 / 10
+            visible(dummy)
+                && owner(dummy) == frame
+                && inside(&vr, &client, 2)
+                && vr.right - vr.left > (client.right - client.left) * 9 / 10
         });
-        check(docked, &format!("E: panel pin -> dummy visible and docked in the tree ({})", fmt_rect(&visible_rect(dummy))));
+        check(
+            docked,
+            &format!("E: panel pin -> dummy visible and docked in the tree ({})", fmt_rect(&visible_rect(dummy))),
+        );
         check(journal_entries() == 1, &format!("E: journal has 1 entry (got {})", journal_entries()));
         unsafe {
             let _ = PostMessageW(Some(frame), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -588,7 +619,10 @@ fn part_r(exe: &PathBuf) {
             println!("  after: left {} right {}", fmt_rect(&a1), fmt_rect(&b1));
             let dl = (a0.right - a0.left) - (a1.right - a1.left);
             check((dl - 80).abs() <= 4, &format!("R: left box shrank by ~80 px (got {dl})"));
-            check((b0.left - b1.left - 80).abs() <= 4, &format!("R: right box grew to the left by ~80 px (left edge moved {})", b0.left - b1.left));
+            check(
+                (b0.left - b1.left - 80).abs() <= 4,
+                &format!("R: right box grew to the left by ~80 px (left edge moved {})", b0.left - b1.left),
+            );
             check(b1.right == b0.right && a1.left == a0.left, "R: outer edges unchanged");
             check(owner(left) == frame && owner(right) == frame, "R: both still docked");
             shot(frame, "r-resized");
@@ -615,10 +649,7 @@ fn part_r(exe: &PathBuf) {
 
 fn main() {
     init_dpi();
-    let exe = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"target\release\gdockr.exe"));
+    let exe = std::env::args().nth(1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"target\release\gdockr.exe"));
     assert!(exe.exists(), "missing {}", exe.display());
     if top_windows().iter().any(|&h| class_name(h) == "GDockRFrame") {
         println!("ABORT: GDockR is already running (not ours to touch)");
@@ -710,7 +741,10 @@ fn main() {
             let _ = DestroyWindow(testw);
             let _ = PostMessageW(Some(frame2), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
-        check(wait_until(5, || matches!(app2.try_wait(), Ok(Some(_)))), "restarted app exits on WM_CLOSE (nothing docked)");
+        check(
+            wait_until(5, || matches!(app2.try_wait(), Ok(Some(_)))),
+            "restarted app exits on WM_CLOSE (nothing docked)",
+        );
     } else {
         let mut app = app;
         let _ = app.kill();
@@ -744,7 +778,8 @@ fn main() {
         check(visible(dummy), "tab drag: dummy visible");
         let vr = visible_rect(dummy);
         check(
-            (vr.left - (to.x - (100.0 * scale) as i32)).abs() <= 4 && (vr.top - (to.y - (12.0 * scale) as i32)).abs() <= 4,
+            (vr.left - (to.x - (100.0 * scale) as i32)).abs() <= 4
+                && (vr.top - (to.y - (12.0 * scale) as i32)).abs() <= 4,
             &format!("tab drag: dummy left under the cursor at {}", fmt_rect(&vr)),
         );
         check(owner(testw) == frame && visible(testw), "tab drag: test window still docked and visible");
@@ -753,7 +788,10 @@ fn main() {
         unsafe {
             let _ = PostMessageW(Some(frame), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
-        check(wait_until(12, || unsafe { !IsWindow(Some(testw)).as_bool() }), "tab drag: test window closed by frame WM_CLOSE");
+        check(
+            wait_until(12, || unsafe { !IsWindow(Some(testw)).as_bool() }),
+            "tab drag: test window closed by frame WM_CLOSE",
+        );
         check(wait_until(12, || matches!(app.try_wait(), Ok(Some(_)))), "tab drag: app exited");
         check(unsafe { IsWindow(Some(dummy)).as_bool() }, "tab drag: undocked dummy NOT closed by the frame");
         check(journal_entries() == 0, "tab drag: journal empty");
@@ -790,9 +828,15 @@ fn main() {
         check(exited, &format!("F: app exited ({} ms)", t0.elapsed().as_millis()));
         pump(500);
         let np_alive = unsafe { IsWindow(Some(dummy)).as_bool() };
-        check(!np_alive || visible(dummy), &format!("F: dummy closed or visible (alive={np_alive}, visible={})", visible(dummy)));
+        check(
+            !np_alive || visible(dummy),
+            &format!("F: dummy closed or visible (alive={np_alive}, visible={})", visible(dummy)),
+        );
         check(unsafe { IsWindow(Some(stub)).as_bool() }, "F: stubborn window survived WM_CLOSE");
-        check(owner(stub).is_invalid() && visible(stub), &format!("F: stubborn released ownerless+visible (owner {}, visible {})", hx(owner(stub)), visible(stub)));
+        check(
+            owner(stub).is_invalid() && visible(stub),
+            &format!("F: stubborn released ownerless+visible (owner {}, visible {})", hx(owner(stub)), visible(stub)),
+        );
         check(journal_entries() == 0, "F: journal empty");
     }
     if !matches!(app.try_wait(), Ok(Some(_))) {
@@ -830,8 +874,22 @@ fn main() {
         check(journal_entries() == 2, "G: journal still holds 2 entries after the kill");
         let (mut app2, frame2) = start_app(&exe);
         pump(800);
-        check(owner(dummy).is_invalid() && visible(dummy), &format!("G: dummy ownerless+visible after rescue (owner {}, visible {})", hx(owner(dummy)), visible(dummy)));
-        check(owner(testw).is_invalid() && visible(testw), &format!("G: test window ownerless+visible after rescue (owner {}, visible {})", hx(owner(testw)), visible(testw)));
+        check(
+            owner(dummy).is_invalid() && visible(dummy),
+            &format!(
+                "G: dummy ownerless+visible after rescue (owner {}, visible {})",
+                hx(owner(dummy)),
+                visible(dummy)
+            ),
+        );
+        check(
+            owner(testw).is_invalid() && visible(testw),
+            &format!(
+                "G: test window ownerless+visible after rescue (owner {}, visible {})",
+                hx(owner(testw)),
+                visible(testw)
+            ),
+        );
         check(journal_entries() == 0, "G: journal empty after the rescue");
         unsafe {
             let _ = PostMessageW(Some(frame2), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -880,7 +938,10 @@ fn main() {
     check(journal_entries() == 2, "H: journal written with 2 entries");
     let (mut app, frame) = start_app(&exe);
     pump(800);
-    check(owner(dummy).is_invalid() && visible(dummy), &format!("H: dummy ownerless+visible after rescue (owner {}, visible {})", hx(owner(dummy)), visible(dummy)));
+    check(
+        owner(dummy).is_invalid() && visible(dummy),
+        &format!("H: dummy ownerless+visible after rescue (owner {}, visible {})", hx(owner(dummy)), visible(dummy)),
+    );
     check(owner(other) == fake_frame, "H: identity mismatch -> other window untouched (still owned)");
     check(journal_entries() == 0, "H: journal empty after the rescue");
     unsafe {
@@ -940,5 +1001,11 @@ fn main() {
         (f, _) => format!("{f} FAILURE(S)"),
     };
     println!("== {verdict} ==");
-    std::process::exit(if fails > 0 { 1 } else if skips > 0 { 3 } else { 0 });
+    std::process::exit(if fails > 0 {
+        1
+    } else if skips > 0 {
+        3
+    } else {
+        0
+    });
 }

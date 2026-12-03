@@ -99,15 +99,35 @@ mod fake {
     }
 
     impl FakeOps {
-        pub fn new() -> Self { Self::default() }
-        pub fn add(&mut self, h: Hwnd, w: FakeWin) { self.wins.insert(h, w); }
-        pub fn add_window(&mut self, h: Hwnd) { self.add(h, FakeWin::default()); }
-        pub fn visible(&self, h: Hwnd) -> bool { self.wins.get(&h).is_some_and(|w| w.visible) }
-        pub fn tool(&self, h: Hwnd) -> bool { self.wins.get(&h).is_some_and(|w| w.tool) }
-        pub fn rect(&self, h: Hwnd) -> Option<Rect> { self.wins.get(&h).and_then(|w| w.rect) }
-        pub fn closed(&self, h: Hwnd) -> bool { self.wins.get(&h).is_some_and(|w| w.closed) }
-        pub fn set_minmax(&mut self, h: Hwnd, v: bool) { if let Some(w) = self.wins.get_mut(&h) { w.minmax = v; } }
-        pub fn minmax(&self, h: Hwnd) -> bool { self.wins.get(&h).is_some_and(|w| w.minmax) }
+        pub fn new() -> Self {
+            Self::default()
+        }
+        pub fn add(&mut self, h: Hwnd, w: FakeWin) {
+            self.wins.insert(h, w);
+        }
+        pub fn add_window(&mut self, h: Hwnd) {
+            self.add(h, FakeWin::default());
+        }
+        pub fn visible(&self, h: Hwnd) -> bool {
+            self.wins.get(&h).is_some_and(|w| w.visible)
+        }
+        pub fn tool(&self, h: Hwnd) -> bool {
+            self.wins.get(&h).is_some_and(|w| w.tool)
+        }
+        pub fn rect(&self, h: Hwnd) -> Option<Rect> {
+            self.wins.get(&h).and_then(|w| w.rect)
+        }
+        pub fn closed(&self, h: Hwnd) -> bool {
+            self.wins.get(&h).is_some_and(|w| w.closed)
+        }
+        pub fn set_minmax(&mut self, h: Hwnd, v: bool) {
+            if let Some(w) = self.wins.get_mut(&h) {
+                w.minmax = v;
+            }
+        }
+        pub fn minmax(&self, h: Hwnd) -> bool {
+            self.wins.get(&h).is_some_and(|w| w.minmax)
+        }
         fn probe(&mut self, h: Hwnd) {
             let Some(p) = &self.journal_probe else { return };
             let j = crate::safety::Journal::load(p);
@@ -137,21 +157,34 @@ mod fake {
                 }
             }
         }
-        pub fn kill(&mut self, h: Hwnd) { if let Some(w) = self.wins.get_mut(&h) { w.alive = false; } }
+        pub fn kill(&mut self, h: Hwnd) {
+            if let Some(w) = self.wins.get_mut(&h) {
+                w.alive = false;
+            }
+        }
     }
 
     impl WindowOps for FakeOps {
-        fn is_alive(&self, h: Hwnd) -> bool { self.wins.get(&h).is_some_and(|w| w.alive) }
-        fn owner(&self, h: Hwnd) -> Option<Hwnd> { self.wins.get(&h).and_then(|w| w.owner) }
+        fn is_alive(&self, h: Hwnd) -> bool {
+            self.wins.get(&h).is_some_and(|w| w.alive)
+        }
+        fn owner(&self, h: Hwnd) -> Option<Hwnd> {
+            self.wins.get(&h).and_then(|w| w.owner)
+        }
         fn identity(&self, h: Hwnd) -> Option<WinIdentity> {
             self.wins.get(&h).filter(|w| w.alive).map(|w| w.identity.clone())
         }
         fn set_owner(&mut self, h: Hwnd, owner: Option<Hwnd>) -> Result<(), OpError> {
             self.probe(h);
             self.log.push(format!("set_owner:{h}"));
-            if self.fail_owner.contains(&h) { return Err(OpError); }
+            if self.fail_owner.contains(&h) {
+                return Err(OpError);
+            }
             match self.wins.get_mut(&h) {
-                Some(w) => { w.owner = owner; Ok(()) }
+                Some(w) => {
+                    w.owner = owner;
+                    Ok(())
+                }
                 None => Err(OpError),
             }
         }
@@ -185,17 +218,23 @@ mod fake {
             let ids: Vec<String> = batch.iter().map(|(h, _)| h.to_string()).collect();
             self.log.push(format!("place:[{}]", ids.join(",")));
             for (h, r) in batch {
-                if let Some(w) = self.wins.get_mut(h) { w.rect = Some(*r); }
+                if let Some(w) = self.wins.get_mut(h) {
+                    w.rect = Some(*r);
+                }
             }
         }
         fn post_close(&mut self, h: Hwnd) {
             self.log.push(format!("post_close:{h}"));
-            if let Some(w) = self.wins.get_mut(&h) { w.closed = true; }
+            if let Some(w) = self.wins.get_mut(&h) {
+                w.closed = true;
+            }
         }
         fn set_tool_window(&mut self, h: Hwnd, on: bool) {
             self.probe(h);
             self.log.push(format!("set_tool_window:{h}:{on}"));
-            if let Some(w) = self.wins.get_mut(&h) { w.tool = on; }
+            if let Some(w) = self.wins.get_mut(&h) {
+                w.tool = on;
+            }
         }
         fn raise(&mut self, h: Hwnd) {
             self.log.push(format!("raise:{h}"));

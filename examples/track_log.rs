@@ -17,16 +17,16 @@ mod config;
 mod controller;
 #[path = "../src/framehit.rs"]
 mod framehit;
+#[path = "../src/geom.rs"]
+mod geom;
 #[path = "../src/guides.rs"]
 mod guides;
 #[path = "../src/layout.rs"]
 mod layout;
-#[path = "../src/safety.rs"]
-mod safety;
-#[path = "../src/geom.rs"]
-mod geom;
 #[path = "../src/ops.rs"]
 mod ops;
+#[path = "../src/safety.rs"]
+mod safety;
 #[path = "../src/win/mod.rs"]
 mod win;
 
@@ -184,12 +184,7 @@ fn main() {
 
     // --- read_attrs ------------------------------------------------------------
     let a = read_attrs(h, our_pid);
-    check(
-        &mut results,
-        "read_attrs(notepad) is candidate",
-        candidate::is_dock_candidate(&a),
-        format!("{a:?}"),
-    );
+    check(&mut results, "read_attrs(notepad) is candidate", candidate::is_dock_candidate(&a), format!("{a:?}"));
     let ours = read_attrs(fh, our_pid);
     check(&mut results, "read_attrs(our frame).is_ours", ours.is_ours, format!("{ours:?}"));
 
@@ -217,9 +212,8 @@ fn main() {
     // --- tracker: title change -----------------------------------------------
     let t_before = title(app.hwnd);
     // From a child process: WINEVENT_SKIPOWNPROCESS drops events our own process causes.
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--settext", &h.to_string()])
-        .spawn();
+    let child =
+        std::process::Command::new(std::env::current_exe().unwrap()).args(["--settext", &h.to_string()]).spawn();
     if let Ok(mut c) = child {
         while matches!(c.try_wait(), Ok(None)) {
             pump(20);
@@ -338,11 +332,12 @@ fn main() {
     drop(tracker);
     println!("({} events of other windows ignored)", OTHERS.get());
     let failed: Vec<_> = results.iter().filter(|(_, ok)| !ok).map(|(n, _)| n.as_str()).collect();
-    println!("\nSUMMARY {}/{} passed{}", results.len() - failed.len(), results.len(), if failed.is_empty() {
-        String::new()
-    } else {
-        format!(", failed: {failed:?}")
-    });
+    println!(
+        "\nSUMMARY {}/{} passed{}",
+        results.len() - failed.len(),
+        results.len(),
+        if failed.is_empty() { String::new() } else { format!(", failed: {failed:?}") }
+    );
     if !failed.is_empty() {
         std::process::exit(1);
     }

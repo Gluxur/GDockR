@@ -31,12 +31,8 @@ pub fn guides(client_screen: Rect, computed: &Computed, cursor: Point, scale: f3
     let mut out = Vec::new();
 
     for gg in &computed.groups {
-        let content = Rect::new(
-            gg.content.x + client_screen.x,
-            gg.content.y + client_screen.y,
-            gg.content.w,
-            gg.content.h,
-        );
+        let content =
+            Rect::new(gg.content.x + client_screen.x, gg.content.y + client_screen.y, gg.content.w, gg.content.h);
         if content.contains(cursor) {
             let c = content.center();
             let d = g + gap;
@@ -104,23 +100,21 @@ pub fn preview_rect(target: DropTarget, computed: &Computed, client_screen: Rect
     match target {
         DropTarget::Root => inner_screen(computed, client_screen),
         DropTarget::FrameEdge(side) => quarter(inner_screen(computed, client_screen), side),
-        DropTarget::Group { group, side } => {
-            match computed.groups.iter().find(|g| g.id == group) {
-                None => client_screen,
-                Some(gg) => {
-                    let c = Rect::new(
-                        gg.content.x + client_screen.x,
-                        gg.content.y + client_screen.y,
-                        gg.content.w,
-                        gg.content.h,
-                    );
-                    match side {
-                        None => c,
-                        Some(s) => half(c, s),
-                    }
+        DropTarget::Group { group, side } => match computed.groups.iter().find(|g| g.id == group) {
+            None => client_screen,
+            Some(gg) => {
+                let c = Rect::new(
+                    gg.content.x + client_screen.x,
+                    gg.content.y + client_screen.y,
+                    gg.content.w,
+                    gg.content.h,
+                );
+                match side {
+                    None => c,
+                    Some(s) => half(c, s),
                 }
             }
-        }
+        },
     }
 }
 
@@ -203,10 +197,7 @@ mod tests {
             preview_rect(DropTarget::FrameEdge(Side::Right), &c, client),
             Rect::new(124 + 976 - 244, 100, 244, 800)
         );
-        assert_eq!(
-            preview_rect(DropTarget::FrameEdge(Side::Left), &c, client),
-            Rect::new(124, 100, 244, 800)
-        );
+        assert_eq!(preview_rect(DropTarget::FrameEdge(Side::Left), &c, client), Rect::new(124, 100, 244, 800));
     }
 
     #[test]

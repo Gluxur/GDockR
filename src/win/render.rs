@@ -148,7 +148,8 @@ impl Renderer {
                 f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             }
             let sign = self.dwrite.CreateEllipsisTrimmingSign(&f)?;
-            let trimming = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+            let trimming =
+                DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
             f.SetTrimming(&trimming, &sign)?;
             Ok(f)
         }
@@ -175,11 +176,8 @@ impl Renderer {
         let size = client_size(hwnd);
         unsafe {
             let props = D2D1_RENDER_TARGET_PROPERTIES { dpiX: 96.0, dpiY: 96.0, ..Default::default() };
-            let hprops = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-                hwnd,
-                pixelSize: size,
-                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-            };
+            let hprops =
+                D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd, pixelSize: size, presentOptions: D2D1_PRESENT_OPTIONS_NONE };
             let target = self.d2d.CreateHwndRenderTarget(&props, &hprops)?;
             let brush = target.CreateSolidColorBrush(&color(TEXT), None)?;
             self.target = Some(target);
@@ -219,7 +217,8 @@ impl Renderer {
             if self.icons.get(&icon.id).is_some_and(|(s, _)| *s == px) {
                 continue;
             }
-            let bmp = super::icon::scaled(icon, px).and_then(|src| unsafe { t.CreateBitmapFromWicBitmap(&src, None) }.ok());
+            let bmp =
+                super::icon::scaled(icon, px).and_then(|src| unsafe { t.CreateBitmapFromWicBitmap(&src, None) }.ok());
             self.icons.insert(icon.id, (px, bmp));
         }
         self.icons.retain(|id, _| used.contains(id));
@@ -271,7 +270,10 @@ impl Renderer {
                         fill(Rect::new(tab.rect.x, tab.rect.y, tab.rect.w, px(2.0).max(1)), ACCENT);
                     }
                     // separator on the right edge of each tab
-                    fill(Rect::new(tab.rect.x + tab.rect.w - 1, tab.rect.y + px(6.0), 1, tab.rect.h - px(12.0)), SEPARATOR);
+                    fill(
+                        Rect::new(tab.rect.x + tab.rect.w - 1, tab.rect.y + px(6.0), 1, tab.rect.h - px(12.0)),
+                        SEPARATOR,
+                    );
                     let bmp = bitmap(&tab.icon);
                     let (icon_r, title_r) = tab_content(tab.rect, tab.close.x - px(4.0), bmp.is_some(), scale);
                     if let (Some(bmp), Some(r)) = (&bmp, icon_r) {
@@ -295,7 +297,11 @@ impl Renderer {
                         fill(r, ACCENT);
                     }
                     // 1 px gap between tabs (end edge).
-                    let gap = if vertical { Rect::new(r.x, r.y + r.h - 1, r.w, 1) } else { Rect::new(r.x + r.w - 1, r.y, 1, r.h) };
+                    let gap = if vertical {
+                        Rect::new(r.x, r.y + r.h - 1, r.w, 1)
+                    } else {
+                        Rect::new(r.x + r.w - 1, r.y, 1, r.h)
+                    };
                     fill(gap, BG);
                     let title = if tab.title.is_empty() { "(sans titre)" } else { tab.title.as_str() };
                     let bmp = bitmap(&tab.icon);

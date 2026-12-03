@@ -26,7 +26,9 @@ use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, VK_LBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, VK_LBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -35,7 +37,6 @@ use super::attrs::{read_attrs, window_title};
 use super::ops_win32::{Win32Ops, frame_bounds, window_rect};
 use super::overlay::Overlay;
 use super::render::{Renderer, TabIcon};
-use panel::PanelChrome;
 use super::tracker::{self, TrackEvent, Tracker, WM_TRACK};
 use super::tray::{self, Tray, WM_TRAY};
 use super::{hwnd as to_hwnd, raw};
@@ -47,6 +48,7 @@ use crate::geom::{Point, Rect};
 use crate::layout::{Computed, GroupId, Orientation, Side, SlotId, SplitterId};
 use crate::ops::Hwnd;
 use crate::safety::journal_path;
+use panel::PanelChrome;
 
 pub const CLASS: PCWSTR = w!("GDockRFrame");
 pub const TITLE: PCWSTR = w!("GDockR");
@@ -81,12 +83,27 @@ enum Mouse {
     PinPress(GroupId),
     /// Tab pressed in a strip, a band or the panel header; the drag starts beyond the
     /// threshold once the cursor leaves `area` (client coordinates).
-    TabPress { slot: SlotId, start: Point, area: Rect },
+    TabPress {
+        slot: SlotId,
+        start: Point,
+        area: Rect,
+    },
     /// Docked window dragged out of its strip; `grab` = cursor offset in its visible rect.
-    TabDrag { hwnd: Hwnd, grab: Point },
-    Splitter { id: SplitterId, horizontal: bool, grab: i32 },
+    TabDrag {
+        hwnd: Hwnd,
+        grab: Point,
+    },
+    Splitter {
+        id: SplitterId,
+        horizontal: bool,
+        grab: i32,
+    },
     /// Open panel's grip (popup) dragged; `extent` = grip thickness.
-    PanelGrip { side: Side, grab: i32, extent: i32 },
+    PanelGrip {
+        side: Side,
+        grab: i32,
+        extent: i32,
+    },
 }
 
 enum After {
@@ -268,9 +285,7 @@ impl AppState {
             TrackEvent::DragStart(h) => {
                 // A drag of ANOTHER window still in progress is stale (its MOVESIZEEND was
                 // lost: only one move-size loop runs at a time): the controller cancels it.
-                if self.ctl.is_closing()
-                    || self.ctl.dragged() == Some(h)
-                    || matches!(self.mouse, Mouse::TabDrag { .. })
+                if self.ctl.is_closing() || self.ctl.dragged() == Some(h) || matches!(self.mouse, Mouse::TabDrag { .. })
                 {
                     return;
                 }
@@ -475,7 +490,8 @@ impl AppState {
     /// one (the press moved the capture to the frame; same client coordinates).
     fn released_on(&self, p: Point, frame: FrameHit, panel: PanelHit) -> bool {
         let c = self.ctl.computed();
-        c.panel.as_ref().is_some_and(|pg| panel_hit(pg, p, self.scale()) == panel) || frame_hit(&c, p, self.scale()) == frame
+        c.panel.as_ref().is_some_and(|pg| panel_hit(pg, p, self.scale()) == panel)
+            || frame_hit(&c, p, self.scale()) == frame
     }
 
     /// Capture taken away (Alt-Tab, focus steal...): every mouse state is reset; a tab
@@ -488,9 +504,7 @@ impl AppState {
             | Mouse::PinPress(_)
             | Mouse::TabPress { .. }
             | Mouse::Splitter { .. }
-            | Mouse::PanelGrip { .. } => {
-                invalidate(self.hwnd)
-            }
+            | Mouse::PanelGrip { .. } => invalidate(self.hwnd),
         }
     }
 
@@ -781,7 +795,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         if msg == WM_DPICHANGED {
             // No state needed; the resulting WM_WINDOWPOSCHANGED re-syncs the controller.
             let r = &*(lp.0 as *const RECT);
-            let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ =
+                SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
             invalidate(h);
             return LRESULT(0);
         }

@@ -96,15 +96,7 @@ pub fn show_menu(frame: HWND, panic_test: bool) -> usize {
         let _ = GetCursorPos(&mut p);
         // Required so the menu closes when the user clicks elsewhere.
         let _ = SetForegroundWindow(frame);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-            p.x,
-            p.y,
-            None,
-            frame,
-            None,
-        );
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, p.x, p.y, None, frame, None);
         let _ = PostMessageW(Some(frame), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         cmd.0.max(0) as usize

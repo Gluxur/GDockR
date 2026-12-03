@@ -30,7 +30,11 @@ fn main() {
     let icon = args.iter().find_map(|a| a.strip_prefix("--icon=")).unwrap_or("").to_string();
     let title = args.iter().find(|a| !a.starts_with("--")).cloned().unwrap_or_else(|| "Smoke dummy".into());
     unsafe {
-        let class_icon = if icon == "class" || icon == "both" { LoadIconW(None, IDI_INFORMATION).unwrap_or_default() } else { HICON::default() };
+        let class_icon = if icon == "class" || icon == "both" {
+            LoadIconW(None, IDI_INFORMATION).unwrap_or_default()
+        } else {
+            HICON::default()
+        };
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let inst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
         let wc = WNDCLASSEXW {

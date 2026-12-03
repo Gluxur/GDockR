@@ -102,7 +102,11 @@ fn hit_name(code: isize) -> &'static str {
 fn probe(p: POINT, names: &[(HWND, &str)]) -> String {
     unsafe {
         let w = WindowFromPoint(p);
-        let name = names.iter().find(|(h, _)| *h == w).map(|(_, n)| n.to_string()).unwrap_or_else(|| format!("other {} {}", hx(w), class_name(w)));
+        let name = names
+            .iter()
+            .find(|(h, _)| *h == w)
+            .map(|(_, n)| n.to_string())
+            .unwrap_or_else(|| format!("other {} {}", hx(w), class_name(w)));
         let mut res = 0usize;
         let lp = LPARAM(((p.y as u16 as isize) << 16) | (p.x as u16 as isize));
         let _ = SendMessageTimeoutW(w, WM_NCHITTEST, WPARAM(0), lp, SMTO_ABORTIFHUNG, 500, Some(&mut res));
@@ -141,7 +145,13 @@ fn main() {
     raise(frame);
     pump(400);
     let (va, vb) = (visible_rect(a.hwnd), visible_rect(b.hwnd));
-    println!("SIDE BY SIDE: A visible {} window {} | B visible {} window {}", fmt_rect(&va), fmt_rect(&window_rect(a.hwnd)), fmt_rect(&vb), fmt_rect(&window_rect(b.hwnd)));
+    println!(
+        "SIDE BY SIDE: A visible {} window {} | B visible {} window {}",
+        fmt_rect(&va),
+        fmt_rect(&window_rect(a.hwnd)),
+        fmt_rect(&vb),
+        fmt_rect(&window_rect(b.hwnd))
+    );
     let y = (va.top + va.bottom) / 2;
     println!("| x | in gap? | WindowFromPoint + WM_NCHITTEST |");
     for x in (va.right - 2)..(vb.left + 2) {

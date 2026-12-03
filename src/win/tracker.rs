@@ -127,7 +127,12 @@ pub(crate) fn classify(event: u32, h: Hwnd, id_object: i32, id_child: i32) -> Op
 
 /// `MoveSizeOrMouse`: a `Moved` with the left button down outside a native
 /// move-size loop (and no synthetic drag already running) starts a drag.
-pub(crate) fn should_synthesize(mode: DragDetect, native_movesize: bool, synth_active: bool, lbutton_down: bool) -> bool {
+pub(crate) fn should_synthesize(
+    mode: DragDetect,
+    native_movesize: bool,
+    synth_active: bool,
+    lbutton_down: bool,
+) -> bool {
     mode == DragDetect::MoveSizeOrMouse && !native_movesize && !synth_active && lbutton_down
 }
 

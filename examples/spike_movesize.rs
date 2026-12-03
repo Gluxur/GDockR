@@ -149,7 +149,9 @@ fn main() {
         }
     }
 
-    println!("\n| App | class | process | HTCAPTION point | MOVESIZESTART | MOVESIZEEND | LOCATIONCHANGE | moved px | notes |");
+    println!(
+        "\n| App | class | process | HTCAPTION point | MOVESIZESTART | MOVESIZEEND | LOCATIONCHANGE | moved px | notes |"
+    );
     println!("|---|---|---|---|---|---|---|---|---|");
     for r in &rows {
         let ok = |b: bool| if b { "✅" } else { "❌" };
@@ -169,6 +171,10 @@ fn main() {
     let missing_start: Vec<_> = rows.iter().filter(|r| !r.start).map(|r| r.name).collect();
     println!(
         "\nDRAG_DETECT suggestion: {}",
-        if missing_start.is_empty() { "MoveSize".to_string() } else { format!("MoveSizeOrMouse (no START: {missing_start:?})") }
+        if missing_start.is_empty() {
+            "MoveSize".to_string()
+        } else {
+            format!("MoveSizeOrMouse (no START: {missing_start:?})")
+        }
     );
 }

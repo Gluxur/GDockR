@@ -233,11 +233,7 @@ fn diff(before: &[String], after: &[String]) -> String {
             removed.push(b.clone());
         }
     }
-    if removed.is_empty() && a.is_empty() {
-        "(no change)".into()
-    } else {
-        format!("-{removed:?} +{a:?}")
-    }
+    if removed.is_empty() && a.is_empty() { "(no change)".into() } else { format!("-{removed:?} +{a:?}") }
 }
 
 #[derive(Default)]
@@ -281,15 +277,15 @@ fn lag_run(frame: HWND, app: HWND, mode: Mode, runs: i32) -> (String, f64, f64, 
     let mut calls = 0usize;
     for _ in 0..runs {
         unsafe {
-            let _ = SetWindowPos(frame, None, wa.left + 40, wa.top + 40, FRAME_W, FRAME_H, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ =
+                SetWindowPos(frame, None, wa.left + 40, wa.top + 40, FRAME_W, FRAME_H, SWP_NOZORDER | SWP_NOACTIVATE);
         }
         defer_move(app, target_for(window_rect(frame), fm, am));
         pump(300);
         let (f0, a0) = (window_rect(frame), window_rect(app));
         let (dx0, dy0) = (a0.left - f0.right, a0.top - f0.top);
-        FOLLOW.with_borrow_mut(|f| {
-            *f = Some(Follow { app, mode, fm, am, calls: 0, in_sync: 0, total_us: 0, max_us: 0 })
-        });
+        FOLLOW
+            .with_borrow_mut(|f| *f = Some(Follow { app, mode, fm, am, calls: 0, in_sync: 0, total_us: 0, max_us: 0 }));
         let stop = Arc::new(AtomicBool::new(false));
         let (fh, ah) = (frame.0 as isize, app.0 as isize);
         let st = stop.clone();
@@ -338,7 +334,8 @@ fn lag_run(frame: HWND, app: HWND, mode: Mode, runs: i32) -> (String, f64, f64, 
     }
     episodes.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let pct = if total > 0 { 100.0 * diverged as f64 / total as f64 } else { 0.0 };
-    let p95 = if episodes.is_empty() { 0.0 } else { episodes[((episodes.len() as f64 * 0.95).ceil() as usize).max(1) - 1] };
+    let p95 =
+        if episodes.is_empty() { 0.0 } else { episodes[((episodes.len() as f64 * 0.95).ceil() as usize).max(1) - 1] };
     let max = episodes.last().copied().unwrap_or(0.0);
     let med = if episodes.is_empty() { 0.0 } else { episodes[episodes.len() / 2] };
     let s = format!(
@@ -358,9 +355,7 @@ fn follow_run(frame: HWND, app: HWND, mode: Mode, drag: bool) -> String {
     }
     defer_move(app, target_for(window_rect(frame), fm, am));
     pump(300);
-    FOLLOW.with_borrow_mut(|f| {
-        *f = Some(Follow { app, mode, fm, am, calls: 0, in_sync: 0, total_us: 0, max_us: 0 })
-    });
+    FOLLOW.with_borrow_mut(|f| *f = Some(Follow { app, mode, fm, am, calls: 0, in_sync: 0, total_us: 0, max_us: 0 }));
     let mut post_ok = 0;
     let mut post_n = 0;
     let t0 = Instant::now();
@@ -487,7 +482,8 @@ fn test_app(uia: &IUIAutomation, name: &str, app: HWND) -> Res {
 
     // (e) SW_HIDE then SW_SHOW
     let rect_before = window_rect(app);
-    let core_before = unsafe { FindWindowExW(Some(app), None, w!("Windows.UI.Core.CoreWindow"), PCWSTR::null()).is_ok() };
+    let core_before =
+        unsafe { FindWindowExW(Some(app), None, w!("Windows.UI.Core.CoreWindow"), PCWSTR::null()).is_ok() };
     unsafe {
         let _ = ShowWindow(app, SW_HIDE);
     }
@@ -503,7 +499,8 @@ fn test_app(uia: &IUIAutomation, name: &str, app: HWND) -> Res {
     let resp = responsive(app);
     let rect_same = window_rect(app) == rect_before;
     let still_owned = owner_of(app) == frame || !r.owner_set; // n/a if it could never be owned
-    let core_after = unsafe { FindWindowExW(Some(app), None, w!("Windows.UI.Core.CoreWindow"), PCWSTR::null()).is_ok() };
+    let core_after =
+        unsafe { FindWindowExW(Some(app), None, w!("Windows.UI.Core.CoreWindow"), PCWSTR::null()).is_ok() };
     let tb2 = taskbar_buttons(uia);
     r.e = Some(hidden && vis && !cloaked && resp && rect_same && still_owned && core_after == core_before);
     r.e_note = format!(
@@ -516,9 +513,8 @@ fn test_app(uia: &IUIAutomation, name: &str, app: HWND) -> Res {
     let removed_now = tb_diff_own != "(no change)";
     let removed_after_cycle = tb_diff_show != "(no change)";
     r.c = Some(r.owner_set && !appwindow && (removed_now || removed_after_cycle));
-    r.c_note = format!(
-        "WS_EX_APPWINDOW={appwindow}; taskbar after owning: {tb_diff_own}; after hide+show: {tb_diff_show}"
-    );
+    r.c_note =
+        format!("WS_EX_APPWINDOW={appwindow}; taskbar after owning: {tb_diff_own}; after hide+show: {tb_diff_show}");
 
     // (f) restore original owner + rect
     let restored = set_owner(app, orig_owner);
@@ -632,7 +628,9 @@ fn main() {
         }
     }
 
-    println!("\n| App | owner set | (a) min/restore | (b) z-order | (c) taskbar/Alt-Tab | (e) hide/show | (f) owner restored |");
+    println!(
+        "\n| App | owner set | (a) min/restore | (b) z-order | (c) taskbar/Alt-Tab | (e) hide/show | (f) owner restored |"
+    );
     println!("|---|---|---|---|---|---|---|");
     for r in &results {
         println!(
@@ -649,8 +647,22 @@ fn main() {
     }
     println!("\nNotes:");
     for r in &results {
-        println!("- {}:\n  a: {}\n  b: {}\n  c: {}\n  d CHANGED steps: {}\n  d CHANGING steps: {}\n  d CHANGED drag: {}\n  d CHANGING drag: {}\n  d LAG CHANGED: {}\n  d LAG CHANGING: {}\n  e: {}\n  f: {}\n  g: {}",
-            r.name, r.a_note, r.b_note, r.c_note, r.d_changed, r.d_changing, r.d_drag_changed, r.d_drag_changing, r.lag_changed, r.lag_changing, r.e_note, r.f_note, r.g_note);
+        println!(
+            "- {}:\n  a: {}\n  b: {}\n  c: {}\n  d CHANGED steps: {}\n  d CHANGING steps: {}\n  d CHANGED drag: {}\n  d CHANGING drag: {}\n  d LAG CHANGED: {}\n  d LAG CHANGING: {}\n  e: {}\n  f: {}\n  g: {}",
+            r.name,
+            r.a_note,
+            r.b_note,
+            r.c_note,
+            r.d_changed,
+            r.d_changing,
+            r.d_drag_changed,
+            r.d_drag_changing,
+            r.lag_changed,
+            r.lag_changing,
+            r.e_note,
+            r.f_note,
+            r.g_note
+        );
     }
     let fails = |f: &dyn Fn(&Res) -> Option<bool>| results.iter().filter(|r| f(r) == Some(false)).count();
     let abc = results.iter().filter(|r| r.a == Some(false) || r.b == Some(false) || r.c == Some(false)).count();

@@ -159,9 +159,7 @@ pub fn process_name(h: HWND) -> String {
 
 pub fn is_cloaked(h: HWND) -> bool {
     let mut c = 0u32;
-    unsafe {
-        DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut c as *mut _ as *mut _, 4).is_ok() && c != 0
-    }
+    unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut c as *mut _ as *mut _, 4).is_ok() && c != 0 }
 }
 
 pub fn window_rect(h: HWND) -> RECT {
@@ -396,7 +394,15 @@ fn hit_test(h: HWND, p: POINT) -> u32 {
     let lp = ((p.y as u32 & 0xFFFF) << 16) | (p.x as u32 & 0xFFFF);
     let mut res = 0usize;
     unsafe {
-        let _ = SendMessageTimeoutW(h, WM_NCHITTEST, WPARAM(0), LPARAM(lp as i32 as isize), SMTO_ABORTIFHUNG, 500, Some(&mut res));
+        let _ = SendMessageTimeoutW(
+            h,
+            WM_NCHITTEST,
+            WPARAM(0),
+            LPARAM(lp as i32 as isize),
+            SMTO_ABORTIFHUNG,
+            500,
+            Some(&mut res),
+        );
     }
     res as u32
 }
@@ -455,7 +461,12 @@ pub fn raise(h: HWND) {
 pub fn work_area() -> RECT {
     let mut r = RECT::default();
     unsafe {
-        let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut r as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        let _ = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut r as *mut _ as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
     }
     r
 }

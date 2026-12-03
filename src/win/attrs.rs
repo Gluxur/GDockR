@@ -21,8 +21,8 @@ pub fn read_attrs(h: Hwnd, our_pid: u32) -> WinAttrs {
         let style = GetWindowLongPtrW(w, GWL_STYLE) as u32;
         let ex = GetWindowLongPtrW(w, GWL_EXSTYLE) as u32;
         let mut cloaked = 0u32;
-        let cloaked = DwmGetWindowAttribute(w, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4).is_ok()
-            && cloaked != 0;
+        let cloaked =
+            DwmGetWindowAttribute(w, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4).is_ok() && cloaked != 0;
         let has_owner = GetWindow(w, GW_OWNER).map(|o| !o.is_invalid()).unwrap_or(false);
         let mut pid = 0u32;
         GetWindowThreadProcessId(w, Some(&mut pid));

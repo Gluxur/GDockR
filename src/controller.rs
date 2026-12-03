@@ -183,8 +183,7 @@ impl<O: WindowOps> Controller<O> {
     }
 
     fn live_docked(&self) -> Vec<Hwnd> {
-        let mut v: Vec<Hwnd> =
-            self.slots.values().filter_map(|s| s.hwnd).filter(|&h| self.ops.is_alive(h)).collect();
+        let mut v: Vec<Hwnd> = self.slots.values().filter_map(|s| s.hwnd).filter(|&h| self.ops.is_alive(h)).collect();
         v.sort();
         v
     }
@@ -213,12 +212,7 @@ impl<O: WindowOps> Controller<O> {
     fn resize_box(&mut self, slot: SlotId, r: Rect) -> bool {
         let s = self.drag_start;
         let moved = |a: i32, b: i32| (a - b).abs() > EDGE_TOL;
-        let now = [
-            moved(r.x, s.x),
-            moved(r.y, s.y),
-            moved(r.x + r.w, s.x + s.w),
-            moved(r.y + r.h, s.y + s.h),
-        ];
+        let now = [moved(r.x, s.x), moved(r.y, s.y), moved(r.x + r.w, s.x + s.w), moved(r.y + r.h, s.y + s.h)];
         for (e, n) in self.resize_edges.iter_mut().zip(now) {
             *e |= n;
         }
@@ -296,8 +290,7 @@ impl<O: WindowOps> Controller<O> {
         let closing = self.closing.is_some();
         if self.minimized {
             if OWNER_MODE == OwnerMode::Manual && !closing {
-                let hide: Vec<Hwnd> =
-                    self.live_docked().into_iter().filter(|&h| !self.hidden_by_us(h)).collect();
+                let hide: Vec<Hwnd> = self.live_docked().into_iter().filter(|&h| !self.hidden_by_us(h)).collect();
                 self.hide_journaled(&hide);
             }
             // Native : le proprietaire (frame) gere la minimisation.
@@ -529,12 +522,8 @@ impl<O: WindowOps> Controller<O> {
                     }
                     Some(target) => {
                         let own = self.layout.group_of(slot);
-                        let own_len = self
-                            .computed()
-                            .groups
-                            .iter()
-                            .find(|g| Some(g.id) == own)
-                            .map_or(0, |g| g.slots.len());
+                        let own_len =
+                            self.computed().groups.iter().find(|g| Some(g.id) == own).map_or(0, |g| g.slots.len());
                         // Deposer sur son propre groupe (centre, ou bord s'il est seul) = recalage.
                         let snap_back = matches!(target,
                             DropTarget::Group { group, side } if Some(group) == own && (side.is_none() || own_len == 1));
@@ -853,14 +842,7 @@ mod tests {
         };
         c.on_drag_start(h, true, wr);
         c.on_drag_move(start, None);
-        let p = c
-            .overlay()
-            .guides
-            .iter()
-            .find(|g| g.target == target)
-            .expect("guide for target")
-            .rect
-            .center();
+        let p = c.overlay().guides.iter().find(|g| g.target == target).expect("guide for target").rect.center();
         c.on_drag_move(p, None);
         c.on_drag_end(h, p, wr);
     }
@@ -1124,9 +1106,7 @@ mod tests {
     }
 
     fn tmp_journal(name: &str) -> PathBuf {
-        std::env::temp_dir()
-            .join(format!("gdockr_ctl_{name}_{}", std::process::id()))
-            .join("state.json")
+        std::env::temp_dir().join(format!("gdockr_ctl_{name}_{}", std::process::id())).join("state.json")
     }
 
     /// L'entree de log juste avant `op` est la sonde disque attendue.

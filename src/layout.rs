@@ -25,7 +25,10 @@ pub enum Side {
 pub enum DropTarget {
     Root,
     /// `side: None` = centre / onglet
-    Group { group: GroupId, side: Option<Side> },
+    Group {
+        group: GroupId,
+        side: Option<Side>,
+    },
     FrameEdge(Side),
 }
 
@@ -312,11 +315,8 @@ fn child_rects(rect: Rect, orientation: Orientation, ratios: &[f32], m: &Metrics
     sizes
         .into_iter()
         .map(|s| {
-            let r = if horiz {
-                Rect::new(pos, rect.y, s, rect.h.max(0))
-            } else {
-                Rect::new(rect.x, pos, rect.w.max(0), s)
-            };
+            let r =
+                if horiz { Rect::new(pos, rect.y, s, rect.h.max(0)) } else { Rect::new(rect.x, pos, rect.w.max(0), s) };
             pos += s + m.splitter;
             r
         })
@@ -450,11 +450,8 @@ impl Layout {
             return;
         }
         let old = self.root.take().unwrap();
-        let (children, ratios) = if side.is_first() {
-            (vec![new, old], vec![0.25, 0.75])
-        } else {
-            (vec![old, new], vec![0.75, 0.25])
-        };
+        let (children, ratios) =
+            if side.is_first() { (vec![new, old], vec![0.25, 0.75]) } else { (vec![old, new], vec![0.75, 0.25]) };
         self.root = Some(Node::Split { orientation, children, ratios });
     }
 
@@ -549,12 +546,8 @@ impl Layout {
             if !has(side) {
                 continue;
             }
-            let groups = self
-                .autohide
-                .iter()
-                .filter(|a| a.side == side)
-                .map(|a| (a.group.id, a.group.slots.clone()))
-                .collect();
+            let groups =
+                self.autohide.iter().filter(|a| a.side == side).map(|a| (a.group.id, a.group.slots.clone())).collect();
             bands.push(BandGeom { side, rect: rect_of(side), groups });
         }
         let inner = Rect::new(client.x + left, client.y + top, (client.w - left - right).max(0), mid_h);
@@ -659,9 +652,7 @@ impl Layout {
         }
         let first = a.group.slots[0];
         let target = match a.anchor {
-            Some((anchor, side))
-                if self.root.as_ref().is_some_and(|r| find_path(r, anchor, &mut Vec::new())) =>
-            {
+            Some((anchor, side)) if self.root.as_ref().is_some_and(|r| find_path(r, anchor, &mut Vec::new())) => {
                 DropTarget::Group { group: anchor, side: Some(side) }
             }
             _ if self.root.is_some() => DropTarget::FrameEdge(a.side),
@@ -746,11 +737,7 @@ impl Layout {
             return;
         }
         let start = origin + sizes[..i].iter().sum::<i32>() + m.splitter * i as i32;
-        let left = if pair < 2 * m.min_pane {
-            pair / 2
-        } else {
-            (pos_px - start).clamp(m.min_pane, pair - m.min_pane)
-        };
+        let left = if pair < 2 * m.min_pane { pair / 2 } else { (pos_px - start).clamp(m.min_pane, pair - m.min_pane) };
         let share = ratios[i] + ratios[i + 1];
         ratios[i] = share * left as f32 / pair as f32;
         ratios[i + 1] = share - ratios[i];

@@ -35,9 +35,16 @@ mod tests {
 
     fn app() -> WinAttrs {
         WinAttrs {
-            visible: true, cloaked: false, has_caption: true, tool_window: false,
-            has_owner: false, is_ours: false, inaccessible: false,
-            class: "Notepad".into(), w: 800, h: 600,
+            visible: true,
+            cloaked: false,
+            has_caption: true,
+            tool_window: false,
+            has_owner: false,
+            is_ours: false,
+            inaccessible: false,
+            class: "Notepad".into(),
+            w: 800,
+            h: 600,
         }
     }
 

@@ -25,10 +25,7 @@ pub struct Journal {
 impl Journal {
     /// Absent ou corrompu -> journal vide.
     pub fn load(path: &Path) -> Journal {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
     }
 
     /// Ecrit `<path>.tmp` puis renomme par-dessus `path`.
@@ -138,9 +135,7 @@ pub fn legacy_journal_path_in(base: &Path) -> PathBuf {
 
 /// %LOCALAPPDATA% (repli : repertoire courant).
 fn local_app_data() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// %LOCALAPPDATA%\GDockR\state.json.
