@@ -2,6 +2,14 @@
 name = "gdockr"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+description = "Dock any third-party Windows app into a Visual Studio-style frame (guides, splits, tabs, auto-hide), without SetParent."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Gluxur/GDockR"
+readme = "README.md"
+keywords = ["windows", "docking", "window-manager", "desktop", "win32"]
+categories = ["gui", "os::windows-apis"]
+exclude = [".github/"]
 
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }

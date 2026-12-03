@@ -1,2 +1,26 @@
+# Build output
 /target
+**/*.rs.bk
+*.pdb
+
+# Local agent / tooling state
 /.superpowers/
+
+# Editors / IDEs
+.vscode/
+!.vscode/extensions.json
+.idea/
+*.iml
+*.swp
+*~
+.vs/
+
+# Windows
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.lnk
+
+# macOS (contributors' machines)
+.DS_Store
