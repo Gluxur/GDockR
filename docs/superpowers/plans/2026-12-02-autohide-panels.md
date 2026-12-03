@@ -1,4 +1,4 @@
-# DockEveryThing — Plan 2a : pin / unpin (auto-hide 4 bords)
+# GDockR — Plan 2a : pin / unpin (auto-hide 4 bords)
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 

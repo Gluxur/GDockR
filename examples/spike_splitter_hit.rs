@@ -1,6 +1,6 @@
 //! Spike: who receives the mouse in the splitter gap between two docked windows?
 //!
-//! Reproduces the docked placement BY HAND (no dockeverything.exe needed): a frame
+//! Reproduces the docked placement BY HAND (no gdockr.exe needed): a frame
 //! window owned by this process, two harness-owned `dummy_win.exe` windows owned by it
 //! (GWLP_HWNDPARENT, top-level, no SetParent), placed with the same DWM compensation as
 //! `ops::compensate` and separated by the 6 DIP splitter gap, side by side then stacked.

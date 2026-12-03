@@ -1125,7 +1125,7 @@ mod tests {
 
     fn tmp_journal(name: &str) -> PathBuf {
         std::env::temp_dir()
-            .join(format!("det_ctl_{name}_{}", std::process::id()))
+            .join(format!("gdockr_ctl_{name}_{}", std::process::id()))
             .join("state.json")
     }
 

@@ -26,7 +26,7 @@ use crate::layout::{Computed, GroupGeom, PanelGeom, Side, SlotId};
 use crate::win::hwnd as to_hwnd;
 use crate::win::render::{BandTabView, BandView, GroupView, Renderer, Scene, TabView};
 
-const CLASS: PCWSTR = w!("DockEveryThingPanelChrome");
+const CLASS: PCWSTR = w!("GDockRPanelChrome");
 /// Band tab hovered this long opens its panel.
 const HOVER_MS: u32 = 400;
 /// Posted to a popup whose WM_PAINT arrived re-entrantly (repainted later).

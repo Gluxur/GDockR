@@ -1,4 +1,6 @@
-# DockEveryThing — Design
+# GDockR — Design
+
+> Projet initialement nommé *DockEveryThing* (renommé GDockR avant publication ; le nom de ce fichier est conservé pour l'historique).
 
 Date : 2026-12-02
 Statut : brouillon, en attente de validation
@@ -26,14 +28,14 @@ Le cadre se comporte comme un bloc : le réduire réduit toutes les applis dedan
 - Plusieurs cadres simultanés (un seul cadre en v1 ; le modèle de données ne doit pas l'interdire).
 - Fenêtres flottantes "gérées" hors cadre (une fenêtre non dockée est simplement libre, non suivie).
 - Bureaux virtuels Windows.
-- Fenêtres d'applis lancées en administrateur quand DockEveryThing ne l'est pas (UIPI bloque leur pilotage ; on les ignore proprement, sans guide de dock).
+- Fenêtres d'applis lancées en administrateur quand GDockR ne l'est pas (UIPI bloque leur pilotage ; on les ignore proprement, sans guide de dock).
 - Restaurer l'**état interne** des applis (onglets ouverts dans Chrome, fichiers dans l'éditeur) : on relance l'appli avec sa ligne de commande, c'est tout.
 - Thèmes, personnalisation poussée, raccourcis configurables.
 - Linux / macOS.
 
 ## 4. Anti-objectifs (échec même si ça "marche")
 
-- **Perdre une fenêtre** : après un crash, un kill ou une sortie de DockEveryThing, une appli reste cachée, hors écran ou "possédée" par un owner mort. Toute modification d'une fenêtre tierce doit être réversible et annulée à la sortie, y compris via un handler de panic et, au démarrage suivant, une passe de "sauvetage" à partir d'un fichier d'état journalisé.
+- **Perdre une fenêtre** : après un crash, un kill ou une sortie de GDockR, une appli reste cachée, hors écran ou "possédée" par un owner mort. Toute modification d'une fenêtre tierce doit être réversible et annulée à la sortie, y compris via un handler de panic et, au démarrage suivant, une passe de "sauvetage" à partir d'un fichier d'état journalisé.
 - **Casser une appli** : rien d'intrusif. Pas de `SetParent`, pas d'injection de DLL, pas de hook dans les processus tiers, pas de modification permanente de style de fenêtre.
 - **Scintillement ou lag pénible** : les fenêtres qui "traînent" derrière le cadre quand on le déplace, ou qui clignotent pendant un resize de split.
 - **Lourdeur** : une appli qui consomme du CPU au repos ou met plus d'une seconde à démarrer (hors temps de lancement des applis restaurées).
@@ -50,7 +52,7 @@ Le cadre se comporte comme un bloc : le réduire réduit toutes les applis dedan
 
 | # | Approche | Pour | Contre | Décision |
 |---|----------|------|--------|----------|
-| 1 | **Pilotage façon gestionnaire de fenêtres** : les fenêtres restent top-level ; DockEveryThing les positionne de l'extérieur sur la zone de leur emplacement (`SetWinEventHook` + `DeferWindowPos` + owner window) | Marche avec toutes les applis, non intrusif, léger. Prouvé par komorebi et GlazeWM (tiling WM en Rust). | Léger décalage possible quand on déplace le cadre vite ; z-order délicat | **Retenue** |
+| 1 | **Pilotage façon gestionnaire de fenêtres** : les fenêtres restent top-level ; GDockR les positionne de l'extérieur sur la zone de leur emplacement (`SetWinEventHook` + `DeferWindowPos` + owner window) | Marche avec toutes les applis, non intrusif, léger. Prouvé par komorebi et GlazeWM (tiling WM en Rust). | Léger décalage possible quand on déplace le cadre vite ; z-order délicat | **Retenue** |
 | 2 | Miroir DWM (`DwmRegisterThumbnail`) : vraie fenêtre cachée, image live dans le cadre | Rendu parfaitement intégré | Il faut renvoyer clavier et souris à l'appli : ingérable | Écartée (option future pour les aperçus d'onglets au survol) |
 | 3 | Injection / hooks dans les processus tiers | Contrôle total | Fragile, antivirus, anti-triche, viole l'anti-objectif "casser une appli" | Écartée |
 | — | `SetParent` (reparentage) | Clipping natif | Déjà essayé et rejeté ; casse Chromium, Electron, UWP | Exclue |
@@ -123,7 +125,7 @@ Note : certaines applis (Chromium, Electron) gèrent leur barre de titre elles-m
 
 ### 7.7 Sauvegarde et restauration
 
-**Format** : JSON (serde) dans `%APPDATA%\DockEveryThing\layouts\<nom>.json`, plus `last.json`.
+**Format** : JSON (serde) dans `%APPDATA%\GDockR\layouts\<nom>.json`, plus `last.json`.
 
 **AppSpec** (par slot), capturé au moment du dock :
 - `exe` : chemin de l'image du processus (`QueryFullProcessImageNameW`)
@@ -159,7 +161,7 @@ Note : certaines applis (Chromium, Electron) gèrent leur barre de titre elles-m
 
 ### 7.8 Sécurité des fenêtres (anti-perte)
 
-- **Journal** `%LOCALAPPDATA%\DockEveryThing\state.json`, réécrit à chaque modification : pour chaque HWND touché, son owner d'origine, s'il est caché par nous, et son rectangle d'origine.
+- **Journal** `%LOCALAPPDATA%\GDockR\state.json`, réécrit à chaque modification : pour chaque HWND touché, son owner d'origine, s'il est caché par nous, et son rectangle d'origine.
 - **Sortie normale** : tout restaurer (owner, visibilité ; position laissée telle quelle).
 - **Panic** : `std::panic::set_hook`, puis la même restauration.
 - **Démarrage** : si un `state.json` non vide est présent, on fait une passe de sauvetage sur les HWND encore vivants avant toute chose.
@@ -175,7 +177,7 @@ Look sobre façon VS Code sombre, entièrement dessiné en Direct2D :
 - icône dans la zone de notification avec Restaurer, Sauvegarder, Libérer toutes les fenêtres et Quitter
 
 ```
-┌─ DockEveryThing ─────────── [💾][⟳] ─ □ ✕ ┐
+┌─ GDockR ─────────────────── [💾][⟳] ─ □ ✕ ┐
 │▐│ [Terminal][Notepad++] │ [Explorer]    │▐│
 │▐│                       │               │▐│
 │▐│                       ├───────────────│▐│
@@ -202,7 +204,7 @@ Look sobre façon VS Code sombre, entièrement dessiné en Direct2D :
 - Barre de titre native conservée en v1.
 - Slot conservé (grisé) quand une appli se ferme.
 - JSON dans `%APPDATA%` ; l'exe restaure `last.json` au lancement.
-- Applis admin ignorées si DockEveryThing n'est pas admin.
+- Applis admin ignorées si GDockR n'est pas admin.
 
 ## 10. Risques à lever en premier (ordre de build conseillé)
 

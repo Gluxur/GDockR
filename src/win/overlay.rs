@@ -100,7 +100,7 @@ impl Overlay {
     pub fn create() -> Option<Overlay> {
         unsafe {
             let inst: HINSTANCE = GetModuleHandleW(None).ok()?.into();
-            let class = w!("DockEveryThingOverlay");
+            let class = w!("GDockROverlay");
             let wc = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(overlay_proc),

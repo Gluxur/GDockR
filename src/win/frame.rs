@@ -48,8 +48,8 @@ use crate::layout::{Computed, GroupId, Orientation, Side, SlotId, SplitterId};
 use crate::ops::Hwnd;
 use crate::safety::journal_path;
 
-pub const CLASS: PCWSTR = w!("DockEveryThingFrame");
-pub const TITLE: PCWSTR = w!("DockEveryThing");
+pub const CLASS: PCWSTR = w!("GDockRFrame");
+pub const TITLE: PCWSTR = w!("GDockR");
 
 const TIMER_DRAG: usize = 1;
 const TIMER_SHUTDOWN: usize = 2;
@@ -826,8 +826,7 @@ pub fn run(panic_test: bool) -> i32 {
         // Failure (e.g. RPC_E_CHANGED_MODE) only costs the tab icons: logged, not fatal.
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         if hr.is_err() {
-            let msg = format!("DockEveryThing: CoInitializeEx failed ({:#010x}): no tab icons
- ", hr.0);
+            let msg = format!("GDockR: CoInitializeEx failed ({:#010x}): no tab icons\n\0", hr.0);
             let wide: Vec<u16> = msg.encode_utf16().collect();
             OutputDebugStringW(PCWSTR(wide.as_ptr()));
         }

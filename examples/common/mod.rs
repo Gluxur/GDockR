@@ -36,7 +36,7 @@ pub fn init_dpi() {
 pub fn scratch_dir() -> PathBuf {
     let d = std::env::var_os("SPIKE_SCRATCH")
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("dockeverything-spike"));
+        .unwrap_or_else(|| std::env::temp_dir().join("gdockr-spike"));
     let _ = std::fs::create_dir_all(&d);
     d
 }

@@ -1,6 +1,6 @@
 # Recette Plan 1 — moteur de dock
 
-Exe : `target\release\dockeverything.exe` (build de la branche `feat/dock-engine`).
+Exe : `target\release\gdockr.exe` (build de la branche `feat/dock-engine`).
 Palette : celle de la tâche 1 (Notepad, Paint, Explorateur, Calculatrice, etc.).
 
 Convention : `[x] auto ✅ <date>` = vérifié par le smoke automatisé (`cargo run --example smoke_app`).
@@ -32,7 +32,7 @@ Les autres cases sont à cocher à la main (notez le résultat / l'app concerné
 
 - [ ] 13. Docker 2 applis (dont un Notepad modifié), **réduire le cadre**, puis « Fermer la fenêtre » depuis la barre des tâches (ou tray → Quitter) : le cadre se restaure, le dialogue « enregistrer ? » est visible ; sans réponse, au bout de 10 s Notepad est libéré **visible**, présent dans la barre des tâches et Alt-Tab.
 - [ ] 14. Docker 2 applis, **réduire le cadre**, tray → « Libérer toutes les fenêtres » : le cadre se restaure ; les deux fenêtres sont libres, visibles, dans la barre des tâches.
-- [ ] 15. Docker 2 applis, **réduire le cadre**, `taskkill /F /IM dockeverything.exe`, relancer : les deux fenêtres sont visibles, sans owner, dans la barre des tâches.
+- [ ] 15. Docker 2 applis, **réduire le cadre**, `taskkill /F /IM gdockr.exe`, relancer : les deux fenêtres sont visibles, sans owner, dans la barre des tâches.
 - [ ] 16. (build debug) Docker 2 applis, **réduire le cadre**, tray → Panic test : les fenêtres sont libérées visibles.
 - [x] 17. Sauvetage au démarrage d'une fenêtre cachée par un propriétaire réduit + contrôle d'identité (HWND réutilisé non touché) — auto ✅ 2026-12-02 (smoke partie H ; la même partie échoue sur l'exe d'avant correctif : notepad reste invisible, la fenêtre d'identité différente est modifiée).
 

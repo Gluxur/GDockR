@@ -41,7 +41,7 @@ fn data(frame: HWND) -> NOTIFYICONDATAW {
         hIcon: app_icon(),
         ..Default::default()
     };
-    let tip: Vec<u16> = "DockEveryThing".encode_utf16().collect();
+    let tip: Vec<u16> = "GDockR".encode_utf16().collect();
     nid.szTip[..tip.len()].copy_from_slice(&tip);
     nid
 }

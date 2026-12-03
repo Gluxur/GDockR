@@ -1,4 +1,4 @@
-# DockEveryThing — Plan 1 : moteur de dock
+# GDockR — Plan 1 : moteur de dock
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -19,7 +19,7 @@
 - **Interdits** : `SetParent`, injection de DLL, hooks in-process dans les processus tiers (`WINEVENT_OUTOFCONTEXT` uniquement), modification **permanente** de style d'une fenêtre tierce.
 - Toute modification d'une fenêtre tierce (owner, visibilité, style temporaire) est journalisée **avant** d'être appliquée, et annulée à l'undock, à la sortie, sur panic et au démarrage suivant.
 - Un seul cadre.
-- Les applis lancées en admin sont ignorées si DockEveryThing ne l'est pas.
+- Les applis lancées en admin sont ignorées si GDockR ne l'est pas.
 - Seuil d'undock : la fenêtre est lâchée à plus de 20 px (DIP) de son emplacement.
 - Fermeture : `WM_CLOSE` envoyé à toutes les fenêtres dockées, attente de 10 s au maximum, puis libération des survivantes. Jamais de kill.
 - Fluidité : pendant un déplacement rapide du cadre, aucune fenêtre ne traîne visiblement plus d'environ une frame (16 ms à 60 Hz).
@@ -71,13 +71,13 @@ docs/spike-results.md
 - Create: `Cargo.toml`, `build.rs`, `src/main.rs`, `.gitignore`
 
 **Interfaces:**
-- Produces : un crate binaire `dockeverything` qui compile, un dépôt git.
+- Produces : un crate binaire `gdockr` qui compile, un dépôt git.
 
 - [ ] **Step 1 : Installer Rust** : `winget install Rustlang.Rustup`, puis `rustup default stable-x86_64-pc-windows-msvc`. Si `link.exe` manque, installer les « Visual Studio Build Tools » avec la charge « C++ build tools ».
   Vérifier : `rtk proxy rustc --version` affiche `rustc 1.x`.
-- [ ] **Step 2 : `git init` dans `D:\DockEveryThing`** ; `.gitignore` contient `/target`.
-- [ ] **Step 3 : `cargo init --name dockeverything`**, puis `cargo add windows serde serde_json` (serde avec la feature `derive`) et `cargo add --build embed-manifest`. Features de `windows` à activer : `Win32_Foundation`, `Win32_UI_WindowsAndMessaging`, `Win32_UI_Accessibility`, `Win32_Graphics_Dwm`, `Win32_Graphics_Direct2D`, `Win32_Graphics_Direct2D_Common`, `Win32_Graphics_DirectWrite`, `Win32_Graphics_Gdi`, `Win32_UI_Shell`, `Win32_UI_HiDpi`, `Win32_System_Threading`, `Win32_UI_Input_KeyboardAndMouse`, `Win32_System_Com`.
-- [ ] **Step 4 : `build.rs`** : `embed_manifest(new_manifest("DockEveryThing").dpi_awareness(DpiAwareness::PerMonitorV2))` si `CARGO_CFG_WINDOWS` est défini. `main.rs` porte `#![windows_subsystem = "windows"]` en release seulement (`cfg_attr(not(debug_assertions), ...)`).
+- [ ] **Step 2 : `git init` dans `D:\GDockR`** ; `.gitignore` contient `/target`.
+- [ ] **Step 3 : `cargo init --name gdockr`**, puis `cargo add windows serde serde_json` (serde avec la feature `derive`) et `cargo add --build embed-manifest`. Features de `windows` à activer : `Win32_Foundation`, `Win32_UI_WindowsAndMessaging`, `Win32_UI_Accessibility`, `Win32_Graphics_Dwm`, `Win32_Graphics_Direct2D`, `Win32_Graphics_Direct2D_Common`, `Win32_Graphics_DirectWrite`, `Win32_Graphics_Gdi`, `Win32_UI_Shell`, `Win32_UI_HiDpi`, `Win32_System_Threading`, `Win32_UI_Input_KeyboardAndMouse`, `Win32_System_Com`.
+- [ ] **Step 4 : `build.rs`** : `embed_manifest(new_manifest("GDockR").dpi_awareness(DpiAwareness::PerMonitorV2))` si `CARGO_CFG_WINDOWS` est défini. `main.rs` porte `#![windows_subsystem = "windows"]` en release seulement (`cfg_attr(not(debug_assertions), ...)`).
 - [ ] **Step 5 : Vérifier** : `rtk cargo build` passe et `rtk cargo test` passe (0 test).
 - [ ] **Step 6 : Commit** de la spec, du plan et du squelette : `chore: scaffold rust crate`.
 
@@ -270,7 +270,7 @@ Règles (taille d'un guide `g = round(32 × scale)`, écart `gap = round(4 × sc
       pub fn release(&mut self, h: Hwnd, ops: &mut dyn WindowOps); // restaure puis oublie
       pub fn release_all(&mut self, ops: &mut dyn WindowOps);
   }
-  pub fn journal_path() -> PathBuf; // %LOCALAPPDATA%\DockEveryThing\state.json
+  pub fn journal_path() -> PathBuf; // %LOCALAPPDATA%\GDockR\state.json
   ```
 
 - [ ] **Step 1 : Tests :**
@@ -444,7 +444,7 @@ Comportement :
   - `std::panic::set_hook`, qui recharge le journal depuis le disque, fait `release_all` puis appelle le hook par défaut.
   - Créer le cadre, l'overlay et le tray, démarrer le tracker, puis lancer la boucle `GetMessageW`.
 - [ ] **Step 2 : `frame.rs`.**
-  - Fenêtre `WS_OVERLAPPEDWINDOW` titrée « DockEveryThing », de 1280×800 DIP. Le `Controller` est stocké dans `GWLP_USERDATA`.
+  - Fenêtre `WS_OVERLAPPEDWINDOW` titrée « GDockR », de 1280×800 DIP. Le `Controller` est stocké dans `GWLP_USERDATA`.
   - Messages :
     - `WM_TRACK` → `drain_events` puis dispatch. `DragStart` passe par `read_attrs` (candidat) + `GetWindowRect`. Pendant un drag, timer de 16 ms : `GetCursorPos` → `on_drag_move`, plus la fin synthétique si `MoveSizeOrMouse`.
     - `WM_WINDOWPOSCHANGED` (ou `WM_WINDOWPOSCHANGING` si `docs/spike-results.md` l'a désigné) et `WM_SIZE` → `on_frame_changed` (client converti en écran, `scale = GetDpiForWindow / 96`, minimized = `IsIconic`).
@@ -471,7 +471,7 @@ Comportement :
 **Files:**
 - Create: `docs/acceptance-plan1.md` (checklist cochée, avec résultats)
 
-- [ ] **Step 1 : Lancer** `target\release\dockeverything.exe` et dérouler la checklist sur la palette de la tâche 1 :
+- [ ] **Step 1 : Lancer** `target\release\gdockr.exe` et dérouler la checklist sur la palette de la tâche 1 :
   1. Glisser chaque appli → les guides apparaissent → la docker au centre, sur un côté, puis sur un bord du cadre.
   2. Onglets : clic pour basculer ; l'onglet inactif est invisible.
   3. Redimensionner via un séparateur : les deux fenêtres suivent et la taille minimale est respectée.

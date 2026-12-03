@@ -1,4 +1,4 @@
-# DockEveryThing — Pin / unpin des panneaux (auto-hide 4 bords) — Design
+# GDockR — Pin / unpin des panneaux (auto-hide 4 bords) — Design
 
 Date : 2026-12-02
 Statut : validé par l'utilisateur (comportement « façon VS », bord le plus proche ; à faire avant sauvegarde/restauration)
@@ -21,7 +21,7 @@ Comme dans Visual Studio : n'importe quel groupe d'onglets peut être « dépuna
 - **Sécurité** : une fenêtre repliée est cachée, avec un journal mis à jour avant le masquage, comme pour un onglet inactif. La fermeture, le panic et le sauvetage la traitent comme n'importe quelle fenêtre dockée.
 
 ```
-┌─ DockEveryThing ──────────────────────────┐
+┌─ GDockR ──────────────────────────────────┐
 │ ▕ [Explorer ▾ 📌]──────────┬────────────▏ │
 │ T▕                         │ [Outlook]  ▏ │
 │ e▕   ← panneau Terminal    │            ▏ │

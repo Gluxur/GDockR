@@ -1,11 +1,11 @@
 //! Automated smoke test of the real app (no human hands).
 //!
 //! Usage: cargo build --release --examples, then
-//!        cargo run --release --example smoke_app [-- path\to\dockeverything.exe]
-//! (default: target\release\dockeverything.exe; env SMOKE_ONLY=E runs part E alone)
+//!        cargo run --release --example smoke_app [-- path\to\gdockr.exe]
+//! (default: target\release\gdockr.exe; env SMOKE_ONLY=E runs part E alone)
 //!
 //! Only touches windows it creates: one throwaway "Dummy" window (examples/dummy_win.rs,
-//! its own process, launched here) and one test window owned by this process. Refuses to run if DockEveryThing is already running.
+//! its own process, launched here) and one test window owned by this process. Refuses to run if GDockR is already running.
 //!
 //! Part A — dock + shutdown: Dummy dragged by its caption onto the Root guide, the
 //!   test window dragged onto the centre guide of the same group (2 tabs: Dummy hidden).
@@ -41,7 +41,7 @@
 //!   behaviour), the right one grow, both still docked; frame closed, journal empty.
 //! Parts whose docking drag cannot run (no caption reachable, e.g. locked session) are
 //! counted as SKIPPED and the run ends INCONCLUSIVE instead of ALL PASS.
-//! Part C — panic hook (only if target\debug\dockeverything.exe exists): the debug app is
+//! Part C — panic hook (only if target\debug\gdockr.exe exists): the debug app is
 //!   started with `--panic-test`, both windows are docked, then the "Panic test" tray
 //!   command (WM_COMMAND 3) is posted: the panic hook must release both windows.
 
@@ -120,7 +120,7 @@ fn process_created(pid: u32) -> u64 {
 }
 
 fn find_frame(pid: u32) -> Option<HWND> {
-    top_windows().into_iter().find(|&h| class_name(h) == "DockEveryThingFrame" && pid_of(h) == pid)
+    top_windows().into_iter().find(|&h| class_name(h) == "GDockRFrame" && pid_of(h) == pid)
 }
 
 fn start_app(exe: &PathBuf) -> (Child, HWND) {
@@ -618,10 +618,10 @@ fn main() {
     let exe = std::env::args()
         .nth(1)
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"target\release\dockeverything.exe"));
+        .unwrap_or_else(|| PathBuf::from(r"target\release\gdockr.exe"));
     assert!(exe.exists(), "missing {}", exe.display());
-    if top_windows().iter().any(|&h| class_name(h) == "DockEveryThingFrame") {
-        println!("ABORT: DockEveryThing is already running (not ours to touch)");
+    if top_windows().iter().any(|&h| class_name(h) == "GDockRFrame") {
+        println!("ABORT: GDockR is already running (not ours to touch)");
         std::process::exit(2);
     }
     // SMOKE_ONLY=E / R: that part alone (quick iteration).
@@ -900,7 +900,7 @@ fn main() {
     }
 
     // ---------------- Part C: panic hook rescue (debug build) ----------------
-    let debug_exe = PathBuf::from(r"target\debug\dockeverything.exe");
+    let debug_exe = PathBuf::from(r"target\debug\gdockr.exe");
     if debug_exe.exists() {
         println!("== Part C: panic hook (debug build, --panic-test) ==");
         pump(500);

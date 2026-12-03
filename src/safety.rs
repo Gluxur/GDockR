@@ -187,7 +187,7 @@ mod tests {
 
     #[test]
     fn rescue_from_disk_of_window_hidden_by_owner_minimize() {
-        let dir = std::env::temp_dir().join(format!("det_safety_rescue_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("gdockr_safety_rescue_{}", std::process::id()));
         let path = dir.join("state.json");
         let mut ops = FakeOps::new();
         ops.add_window(10);
@@ -265,7 +265,7 @@ mod tests {
 
     #[test]
     fn legacy_state_json_without_identity_loads() {
-        let dir = std::env::temp_dir().join(format!("det_safety_legacy_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("gdockr_safety_legacy_{}", std::process::id()));
         let path = dir.join("state.json");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -297,7 +297,7 @@ mod tests {
 
     #[test]
     fn journal_roundtrip_and_corrupt_file() {
-        let dir = std::env::temp_dir().join(format!("det_safety_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("gdockr_safety_test_{}", std::process::id()));
         let path = dir.join("sub").join("state.json");
         let mut j = Journal::default();
         j.record(10, Some(5), fid());
